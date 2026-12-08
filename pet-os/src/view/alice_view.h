@@ -51,6 +51,9 @@ public:
     void add_chip_view(size_t index, std::unique_ptr<ChipView> chip_view);
     const AliceFonts& fonts() const { return fonts_; }
     const ImageAsset& alice_mini() const { return alice_mini_; }
+    const ImageAsset& alice_home() const { return alice_home_; }
+    const ImageAsset& icon_mic() const { return icon_mic_; }
+    const ImageAsset& icon_check() const { return icon_check_; }
 
 private:
     // Pre-rendered chip art per chip: large (selected), small (neighbour), tilted (slotted), title text.

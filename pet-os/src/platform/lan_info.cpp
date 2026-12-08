@@ -182,8 +182,21 @@ std::string dhcp_state(const std::string& interface_name, [[maybe_unused]] std::
     return "dynamic";
 #else
     if (proc::run_capture({"ip", "-4", "addr", "show", "dev", interface_name}, out, 2000) != 0) return {};
-    return out.find(" dynamic") != std::string::npos ? "dynamic" : "static";
-    // TODO(device): read the DHCP server from NetworkManager (`nmcli -t -f DHCP4 dev show`).
+    if (out.find(" dynamic") == std::string::npos) return "static";
+    std::string nm;
+    if (proc::run_capture({"nmcli", "-t", "-f", "DHCP4", "dev", "show", interface_name}, nm, 2000) == 0) {
+        std::istringstream lines(nm);
+        std::string line;
+        while (std::getline(lines, line)) {
+            const size_t at = line.find("dhcp_server_identifier = ");
+            if (at != std::string::npos) {
+                server = line.substr(at + 25);
+                while (!server.empty() && (server.back() == '\r' || server.back() == ' ')) server.pop_back();
+                break;
+            }
+        }
+    }
+    return "dynamic";
 #endif
 }
 

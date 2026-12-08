@@ -269,6 +269,21 @@ fi
 evidence "CPU frequency" sh -c 'p=/sys/devices/system/cpu/cpufreq/policy0; for f in scaling_governor cpuinfo_min_freq cpuinfo_max_freq scaling_available_frequencies; do echo "$f: $(cat $p/$f 2>/dev/null)"; done'
 evidence "rfkill" sh -c 'for r in /sys/class/rfkill/rfkill*; do echo "$(basename $r) $(cat $r/type) soft=$(cat $r/soft)"; done'
 evidence "LEDs" ls /sys/class/leds
+evidence "Power switch candidates (regulators / HDMI / audio / IR)" sh -c '
+  echo "--- regulators ---";
+  for r in /sys/class/regulator/regulator.*; do [ -r "$r/name" ] && echo "$(basename "$r"): $(cat "$r/name") state=$(cat "$r/state" 2>/dev/null)"; done;
+  echo "--- audio power/control ---";
+  for f in /sys/class/sound/card*/device/power/control /sys/bus/i2c/devices/*/power/control; do [ -r "$f" ] && echo "$f=$(cat "$f" 2>/dev/null)"; done | head -n 20;
+  echo "--- drm connectors ---";
+  for c in /sys/class/drm/card*-*; do [ -r "$c/status" ] && echo "$(basename "$c"): status=$(cat "$c/status" 2>/dev/null) dpms=$(cat "$c/dpms" 2>/dev/null)"; done;
+  echo "--- lirc / ir ---";
+  ls -la /dev/lirc* /sys/class/rc/rc* 2>/dev/null || true;
+  echo "--- KEY_LEFTCTRL evdev check ---";
+  for ev in /sys/class/input/event*; do
+    [ -r "$ev/device/name" ] || continue
+    [ -r "$ev/device/capabilities/key" ] && echo "$(basename "$ev") ($(cat "$ev/device/name")): key=$(cat "$ev/device/capabilities/key")"
+  done
+'
 (( IS_ROOT )) && result PASS "Power profile writes" "root can write cpu online / cpufreq / rfkill: profiles=on will work when the app runs as root" \
     || result CHECK "Power profile writes" "needs root or udev rules for the app's user"
 

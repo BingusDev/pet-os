@@ -24,16 +24,14 @@ using viewmodel::chips::VoiceChip;
 
 } // namespace
 
-VoiceView::VoiceView(lv_obj_t* root, const AliceFonts& fonts, const std::filesystem::path& art_dir)
+VoiceView::VoiceView(lv_obj_t* root, const AliceFonts& fonts, const ImageAsset& alice_home, const ImageAsset& icon_mic)
     : fonts_(fonts) {
     frame_ = make_chip_frame(root, kVoiceTheme, fonts_);
-    load_navi_picture(art_dir / "alice-home.png", 110, 110, alice_);
-    load_png(art_dir / "icon-mic-11.png", mic_);
     lv_label_set_text(frame_.title, "VOICE");
     lv_obj_t* bar = lv_obj_get_parent(frame_.tag);
-    mic_icon_ = image(bar, mic_, 0, 2);
+    mic_icon_ = image(bar, icon_mic, 0, 2);
 
-    alice_img_ = image(frame_.body, alice_, 2, 8);
+    alice_img_ = image(frame_.body, alice_home, 2, 8);
 
     // Push-to-talk: live mic level bars, status, privacy line.
     wave_ = layer(frame_.body, kWaveX, 6, VoiceChip::kWaveBars * 5, 30);

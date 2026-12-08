@@ -42,10 +42,9 @@ std::string last_octet(const std::string& ip) {
 
 } // namespace
 
-LanTechView::LanTechView(lv_obj_t* root, const AliceFonts& fonts, const std::filesystem::path& art_dir)
-    : fonts_(fonts) {
+LanTechView::LanTechView(lv_obj_t* root, const AliceFonts& fonts, const ImageAsset& icon_check)
+    : fonts_(fonts), check_(icon_check) {
     frame_ = make_chip_frame(root, kLanTheme, fonts_);
-    load_png(art_dir / "icon-check.png", check_);
     body_ = layer(frame_.body, 0, 0, 320, 139);
 }
 

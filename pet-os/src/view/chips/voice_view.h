@@ -16,7 +16,7 @@ namespace view {
 // VOICE screens from mockups/comms.html: 1 push-to-talk, 2 Alice answers.
 class VoiceView : public ChipView {
 public:
-    VoiceView(lv_obj_t* root, const AliceFonts& fonts, const std::filesystem::path& art_dir);
+    VoiceView(lv_obj_t* root, const AliceFonts& fonts, const ImageAsset& alice_home, const ImageAsset& icon_mic);
     ~VoiceView() override;
     lv_obj_t* screen() const override { return frame_.screen; }
     void render(const viewmodel::ChipModule& chip) override;
@@ -24,8 +24,6 @@ public:
 private:
     AliceFonts fonts_;
     ChipFrame frame_;
-    ImageAsset alice_{};
-    ImageAsset mic_{};
     lv_obj_t* mic_icon_{nullptr};
     lv_obj_t* alice_img_{nullptr};
     lv_obj_t* wave_{nullptr};

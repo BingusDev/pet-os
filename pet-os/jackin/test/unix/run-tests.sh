@@ -109,7 +109,7 @@ check "client shows the operator" "$WORK/client.out" 'operator: Holden'
 check "client shows chips" "$WORK/client.out" 'PET chips: Jellyfin,Retro'
 check "client shows the PET's Navi" "$WORK/client.out" 'Norm: Hi, I am Norm.'
 check "client says the run was not run" "$WORK/client.out" 'not run'
-check "client says the share was refused" "$WORK/client.out" "doesn't do that"
+check "client says the share was refused" "$WORK/client.out" "sharing is off"
 check "video handed to the opener" "$WORK/opened" 'http://127.0.0.1:9/x.mp4'
 check "client reports jack out" "$WORK/client.out" 'PET says jack out: test done'
 if [ "$CODE" -eq 0 ]; then pass "exit 0 on jack out"; else fail "exit code $CODE on jack out"; fi
@@ -137,6 +137,98 @@ JACKIN_PET=127.0.0.1 JACKIN_PORT=1 bash "$CLIENT" </dev/null >"$WORK/client3.out
 CODE=$?
 check "clear message when no PET answers" "$WORK/client3.out" "can't reach the PET"
 if [ "$CODE" -eq 1 ]; then pass "exit 1 when no PET answers"; else fail "exit code $CODE with no PET"; fi
+
+# ---- scenario 4: opt-in Ask mode (y/n) and Share PC Internet tunnel ---------
+echo "== scenario 4: Ask mode and Share PC Internet"
+start_pet "$WORK/pet4.out"
+: >"$WORK/keys4"
+TUN_PORT=$((PORT + 1))
+UP_PORT=$((PORT + 2))
+UP_PID=
+TUN_PID=
+if command -v python3 >/dev/null 2>&1; then
+    python3 - "$UP_PORT" "$TUN_PORT" "$WORK/tunnel4.out" <<'PY' >/dev/null 2>&1 &
+import socket, sys, threading
+up_port, tun_port, out_path = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+up = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+up.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+up.bind(("127.0.0.1", up_port))
+up.listen(4)
+tun = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+tun.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+tun.bind(("127.0.0.1", tun_port))
+tun.listen(4)
+up.settimeout(10)
+tun.settimeout(10)
+
+def serve_up():
+    try:
+        c, _ = up.accept()
+        c.sendall(b"HELLO-UPSTREAM\n")
+        c.close()
+    except OSError:
+        pass
+    up.close()
+
+t = threading.Thread(target=serve_up, daemon=True)
+t.start()
+try:
+    c, _ = tun.accept()
+    c.settimeout(5)
+    data = b""
+    while True:
+        chunk = c.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    with open(out_path, "wb") as f:
+        f.write(data)
+    c.close()
+except OSError:
+    pass
+tun.close()
+t.join(timeout=2)
+PY
+    TUN_PID=$!
+fi
+
+tail -f "$WORK/keys4" | JACKIN_PET=127.0.0.1 JACKIN_PORT="$PORT" JACKIN_TUNNEL_PORT="$TUN_PORT" \
+    JACKIN_OPENER="$OPENER" JACKIN_TEST_OPENED="$WORK/opened4" JACKIN_TRUST_FILE="$WORK/trust4" \
+    JACKIN_TEST_ALLOW_LOOPBACK=1 bash "$CLIENT" >"$WORK/client4.out" 2>&1 &
+CLIENT_PID=$!
+sleep 2
+# Enable Ask mode and Share PC Internet via interactive keys.
+printf 'a\n' >>"$WORK/keys4"
+sleep 0.5
+say '{"t":"run","id":7,"cmd":"echo ok-from-ask"}'
+sleep 0.5
+printf 'y\n' >>"$WORK/keys4"
+sleep 0.5
+say '{"t":"run","id":8,"cmd":"echo should-not-run"}'
+sleep 0.5
+printf 'n\n' >>"$WORK/keys4"
+sleep 0.5
+if [ -n "$TUN_PID" ]; then
+    printf 'n\n' >>"$WORK/keys4"
+    sleep 0.5
+    say "{\"t\":\"net_open\",\"id\":9,\"host\":\"127.0.0.1\",\"port\":$UP_PORT}"
+    wait "$TUN_PID" 2>/dev/null || true
+fi
+say '{"t":"jackout","why":"scenario 4 done"}'
+wait "$CLIENT_PID" 2>/dev/null || true
+CLIENT_PID=
+pkill -f "tail -f $WORK/keys4" 2>/dev/null || true
+stop_pet
+
+check "Ask mode announces state full:true" "$WORK/pet4.out" '"mode":"ask"'
+check "confirmed Ask command ran and returned output" "$WORK/pet4.out" '"out":"ok-from-ask"'
+check "declined Ask command returned declined" "$WORK/pet4.out" '"reason":"declined"'
+absent "declined command did not run" "$WORK/pet4.out" 'should-not-run'
+if [ -n "$TUN_PID" ]; then
+    check "Share PC Internet announces net:true" "$WORK/pet4.out" '"net":true'
+    check "tunnel handshake sent tunnel 9" "$WORK/tunnel4.out" 'tunnel 9'
+    check "tunnel piped upstream payload" "$WORK/tunnel4.out" 'HELLO-UPSTREAM'
+fi
 
 echo
 if [ "$FAILS" -eq 0 ]; then

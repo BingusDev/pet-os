@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "platform/worker_pool.h"
 #include "viewmodel/keys.h"
 
 #include <atomic>
@@ -13,13 +14,12 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 
 namespace viewmodel {
 
 // One battle chip's screen logic (BUILD-PLAN: "every chip = one module").
 // LVGL-free: the matching view in view/chips/ renders it from the accessors of
-// the concrete class. Network / process work runs on detached workers and is
+// the concrete class. Network / process work runs on the shared worker pool and is
 // drained in tick() on the UI thread, so a chip never blocks the frame loop.
 class ChipModule {
 public:
@@ -55,28 +55,29 @@ private:
     uint32_t revision_{0};
 };
 
-// Results posted by detached workers, drained on the UI thread. Workers hold a
+// Results posted by background workers, drained on the UI thread. Workers hold a
 // shared_ptr, so destroying the owner never waits on a slow socket.
 template <typename T>
 class Mailbox {
 public:
     Mailbox() : inbox_(std::make_shared<Inbox>()) {}
 
-    // Runs `job` on a detached thread; its return value is posted to the mailbox.
+    // Runs `job` on the shared bounded worker pool; its return value is posted to the mailbox.
     void run(std::function<T()> job) {
         ++inbox_->pending;
-        std::thread([inbox = inbox_, job = std::move(job)]() {
-            struct PendingGuard {
-                std::shared_ptr<Inbox> inbox;
-                ~PendingGuard() { --inbox->pending; }
-            } guard{inbox};
+        struct PendingGuard {
+            std::shared_ptr<Inbox> inbox;
+            ~PendingGuard() { --inbox->pending; }
+        };
+        auto guard = std::make_shared<PendingGuard>(PendingGuard{inbox_});
+        platform::worker_pool::submit([guard = std::move(guard), job = std::move(job)]() {
             try {
                 T value = job();
-                std::lock_guard<std::mutex> lock(inbox->mutex);
-                inbox->items.push_back(std::move(value));
+                std::lock_guard<std::mutex> lock(guard->inbox->mutex);
+                guard->inbox->items.push_back(std::move(value));
             } catch (...) {
             }
-        }).detach();
+        });
     }
 
     bool poll(T& out) {

@@ -2036,6 +2036,29 @@ void test_audit_regressions() {
             CHECK(saw_disc);
         }
     }
+
+    // 11. Shared bounded worker_pool runs tasks, survives exceptions, and restarts after shutdown.
+    {
+        std::atomic<int> done{0};
+        for (int i = 0; i < 24; ++i) {
+            platform::worker_pool::submit([&done, i]() {
+                if (i == 5) throw std::runtime_error("boom");
+                ++done;
+            });
+        }
+        for (int w = 0; w < 200 && done.load() < 23; ++w) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(done.load() == 23);
+        platform::worker_pool::shutdown();
+        std::atomic<bool> after{false};
+        platform::worker_pool::submit([&after]() { after = true; });
+        for (int w = 0; w < 200 && !after.load(); ++w) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(after.load());
+        platform::worker_pool::shutdown();
+    }
 }
 
 int main() {

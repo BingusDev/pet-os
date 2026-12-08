@@ -1,27 +1,36 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 #
-# JACK IN client for macOS and Linux. Needs nothing installed: bash (3.2 or
-# later), its /dev/tcp, sed, awk, ps, df, grep, and open (macOS) or xdg-open
-# (Linux). It runs in Read mode: it never sends keys, never runs the PET's
-# commands and never shares this computer's Internet. README.txt lists the gaps.
+# JACK IN client for macOS and Linux. Needs nothing installed beyond what the
+# system ships with (bash 3.2+, /dev/tcp, sed, awk, ps, df, grep, open/xdg-open;
+# python3 enables Share PC Internet and the RomM 127.0.0.1 secure-context proxy;
+# arecord/rec enables voice). Starts in Read mode by default; Ask mode (y/n per
+# command) and Share PC Internet are opt-in keys. See README.txt.
 #
 #   bash jackin-client.sh
 #
 # Environment (for tests; the defaults are the PET):
-#   JACKIN_PET     the PET's address on the USB network   (10.55.0.1)
-#   JACKIN_PORT    control port                           (7341)
-#   JACKIN_OPENER  program that opens a URL               (open / xdg-open)
+#   JACKIN_PET          the PET's address on the USB network   (10.55.0.1)
+#   JACKIN_PORT         control port                           (7341)
+#   JACKIN_TUNNEL_PORT  Share PC Internet tunnel port          (7342)
+#   JACKIN_OPENER       program that opens a URL               (open / xdg-open)
 set -u
 trap '' PIPE
 
 PET_HOST=${JACKIN_PET:-10.55.0.1}
 PET_PORT=${JACKIN_PORT:-7341}
-APP_NAME="jackin-sh 1.0"
+PET_TUNNEL_PORT=${JACKIN_TUNNEL_PORT:-7342}
+APP_NAME="jackin-sh 1.1"
 EXIT_CODE=0
 READER_PID=
 STATE_DIR=
 NAVI_FILE=
+MODE_FILE=
+NET_FILE=
+PENDING_ID_FILE=
+PENDING_CMD_FILE=
+GAME_PROXY_PID=
+GAME_PROXY_PORT=
 
 case "$(uname -s)" in
     Darwin) OS=macos; OPENER=${JACKIN_OPENER:-open} ;;
@@ -234,6 +243,41 @@ get_navi() {
     printf '%s' "${n:-$NAVI}"
 }
 
+get_mode() {
+    local m="read"
+    if [ -n "${MODE_FILE:-}" ] && [ -r "$MODE_FILE" ]; then
+        IFS= read -r m <"$MODE_FILE" 2>/dev/null || true
+    fi
+    [ "$m" = "ask" ] && printf 'ask' || printf 'read'
+}
+
+set_mode() {
+    local m=$1
+    [ -n "${MODE_FILE:-}" ] && printf '%s\n' "$m" >"$MODE_FILE.tmp" && mv -f "$MODE_FILE.tmp" "$MODE_FILE"
+}
+
+get_net() {
+    local n="0"
+    if [ -n "${NET_FILE:-}" ] && [ -r "$NET_FILE" ]; then
+        IFS= read -r n <"$NET_FILE" 2>/dev/null || true
+    fi
+    [ "$n" = "1" ] && printf '1' || printf '0'
+}
+
+set_net() {
+    local n=$1
+    [ -n "${NET_FILE:-}" ] && printf '%s\n' "$n" >"$NET_FILE.tmp" && mv -f "$NET_FILE.tmp" "$NET_FILE"
+}
+
+send_state() {
+    local m n full=false net=false
+    m=$(get_mode)
+    n=$(get_net)
+    [ "$m" = "ask" ] && full=true
+    [ "$n" = "1" ] && net=true
+    send "{\"t\":\"state\",\"full\":$full,\"admin\":false,\"net\":$net,\"input\":false,\"mode\":\"$m\"}"
+}
+
 trust_token() {
     local token=""
     [ -r "$TRUST_FILE" ] && IFS= read -r token <"$TRUST_FILE"
@@ -351,6 +395,205 @@ do_scan() {
     log "scan done (read-only). Defender is Windows-only, so it shows as ?."
 }
 
+# ---- Share PC Internet (reverse TCP tunnel via python3) ----------------------
+
+kill_tunnels() {
+    local pid
+    if [ -n "${STATE_DIR:-}" ] && [ -r "$STATE_DIR/tunnels.pids" ]; then
+        while IFS= read -r pid; do
+            [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+        done <"$STATE_DIR/tunnels.pids"
+        : >"$STATE_DIR/tunnels.pids"
+    fi
+}
+
+handle_net_open() {
+    local line=$1 id host port raw_id
+    id=$(json_raw id "$line")
+    valid_json_id "$id" || id=null
+    raw_id=$(printf '%s' "$id" | tr -d '"')
+    host=$(json_str host "$line")
+    port=$(json_raw port "$line")
+    if [ "$(get_net)" != "1" ]; then
+        send "{\"t\":\"net_fail\",\"id\":$id}"
+        log "PET asked to share this computer's Internet; sharing is off (press n to enable)."
+        return 0
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        send "{\"t\":\"net_fail\",\"id\":$id}"
+        log "Share PC Internet needs python3 on this computer."
+        return 0
+    fi
+    case "$port" in
+        ''|*[!0-9]*)
+            send "{\"t\":\"net_fail\",\"id\":$id}"
+            return 0 ;;
+    esac
+    if [ -z "$host" ] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+        send "{\"t\":\"net_fail\",\"id\":$id}"
+        return 0
+    fi
+    (
+        python3 - "$raw_id" "$host" "$port" "$PET_HOST" "$PET_TUNNEL_PORT" "${JACKIN_TEST_ALLOW_LOOPBACK:-0}" <<'PY' 3>&-
+import ipaddress, socket, sys, threading
+
+tid, host, port_s, pet_host, tunnel_port_s, allow_lo = sys.argv[1:7]
+port = int(port_s)
+tunnel_port = int(tunnel_port_s)
+
+def is_blocked(ip_str):
+    if allow_lo == "1":
+        return False
+    ip = ipaddress.ip_address(ip_str)
+    if ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast:
+        return True
+    if ip_str == pet_host:
+        return True
+    return False
+
+infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+upstream = None
+for fam, stype, proto, _, sa in infos:
+    if is_blocked(sa[0]):
+        sys.exit(2)
+    try:
+        s = socket.socket(fam, stype, proto)
+        s.settimeout(10)
+        s.connect(sa)
+        s.settimeout(None)
+        upstream = s
+        break
+    except OSError:
+        try:
+            s.close()
+        except Exception:
+            pass
+if upstream is None:
+    sys.exit(3)
+
+try:
+    tunnel = socket.create_connection((pet_host, tunnel_port), timeout=10)
+    tunnel.settimeout(None)
+    tunnel.sendall(f"tunnel {tid}\n".encode("ascii"))
+except OSError:
+    upstream.close()
+    sys.exit(4)
+
+def pipe(src, dst):
+    try:
+        while True:
+            data = src.recv(16384)
+            if not data:
+                break
+            dst.sendall(data)
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+    except OSError:
+        try:
+            dst.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+t1 = threading.Thread(target=pipe, args=(upstream, tunnel), daemon=True)
+t2 = threading.Thread(target=pipe, args=(tunnel, upstream), daemon=True)
+t1.start()
+t2.start()
+t1.join()
+t2.join()
+try:
+    upstream.close()
+except OSError:
+    pass
+try:
+    tunnel.close()
+except OSError:
+    pass
+PY
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            send "{\"t\":\"net_fail\",\"id\":$id}"
+        fi
+    ) </dev/null >/dev/null 2>&1 &
+    printf '%s\n' "$!" >>"$STATE_DIR/tunnels.pids"
+}
+
+# ---- RomM local 127.0.0.1 secure-context proxy (via python3) -----------------
+
+start_game_proxy() {
+    local target_host=$1 target_port=$2
+    command -v python3 >/dev/null 2>&1 || return 1
+    if [ -n "$GAME_PROXY_PID" ] && kill -0 "$GAME_PROXY_PID" 2>/dev/null && [ -n "$GAME_PROXY_PORT" ]; then
+        printf '%s' "$GAME_PROXY_PORT"
+        return 0
+    fi
+    local port_file="$STATE_DIR/game-proxy.port"
+    rm -f "$port_file"
+    python3 - "$target_host" "$target_port" "$port_file" <<'PY' </dev/null >/dev/null 2>&1 3>&- &
+import socket, sys, threading
+
+target_host, target_port_s, port_file = sys.argv[1:4]
+target_port = int(target_port_s)
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(32)
+local_port = srv.getsockname()[1]
+with open(port_file, "w") as f:
+    f.write(f"{local_port}\n")
+
+def pipe(src, dst):
+    try:
+        while True:
+            data = src.recv(16384)
+            if not data:
+                break
+            dst.sendall(data)
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+def handle(client):
+    try:
+        up = socket.create_connection((target_host, target_port), timeout=10)
+    except OSError:
+        client.close()
+        return
+    t1 = threading.Thread(target=pipe, args=(client, up), daemon=True)
+    t2 = threading.Thread(target=pipe, args=(up, client), daemon=True)
+    t1.start(); t2.start(); t1.join(); t2.join()
+    for s in (client, up):
+        try:
+            s.close()
+        except OSError:
+            pass
+
+while True:
+    try:
+        c, _ = srv.accept()
+        threading.Thread(target=handle, args=(c,), daemon=True).start()
+    except OSError:
+        break
+PY
+    GAME_PROXY_PID=$!
+    local tries=0
+    while [ ! -s "$port_file" ] && [ "$tries" -lt 40 ]; do
+        sleep 0.05 2>/dev/null || sleep 1
+        tries=$((tries + 1))
+    done
+    if [ -s "$port_file" ]; then
+        IFS= read -r GAME_PROXY_PORT <"$port_file"
+        printf '%s' "$GAME_PROXY_PORT"
+        return 0
+    fi
+    return 1
+}
+
 # ---- PET messages ------------------------------------------------------------
 
 handle_alice() {
@@ -362,7 +605,27 @@ handle_alice() {
     ok=$(json_raw ok "$line")
     [ -n "$heard" ] && log "you (voice): $heard"
     if [ "$ok" = true ]; then log "$navi: $text"; else log "$navi couldn't answer: $text"; fi
-    [ -n "$cmd" ] && log "$navi wants to run: $cmd (not run: this client runs no PET commands)"
+    if [ -n "$cmd" ]; then
+        if [ "$(get_mode)" = "ask" ]; then
+            log "$navi suggests: $cmd (will ask [y/N] if the PET runs it)"
+        else
+            log "$navi wants to run: $cmd (not run: Read mode; press a for Ask mode)"
+        fi
+    fi
+}
+
+clear_pending_run() {
+    rm -f "$PENDING_ID_FILE" "$PENDING_CMD_FILE" 2>/dev/null || true
+}
+
+decline_pending_run() {
+    local reason=${1:-declined} id
+    if [ -r "$PENDING_ID_FILE" ]; then
+        IFS= read -r id <"$PENDING_ID_FILE" 2>/dev/null || true
+        clear_pending_run
+        valid_json_id "$id" || id=null
+        send "{\"t\":\"result\",\"id\":$id,\"ok\":false,\"reason\":$(jstr "$reason"),\"out\":\"\"}"
+    fi
 }
 
 handle_run() {
@@ -370,8 +633,40 @@ handle_run() {
     id=$(json_raw id "$1")
     valid_json_id "$id" || id=null
     cmd=$(json_str cmd "$1")
-    log "PET asked to run: $cmd (not run: this client stays in Read mode)"
-    send "{\"t\":\"result\",\"id\":$id,\"ok\":false,\"reason\":\"read-only\",\"out\":\"\"}"
+    if [ "$(get_mode)" != "ask" ]; then
+        log "PET asked to run: $cmd (not run: Read mode; press a for Ask mode)"
+        send "{\"t\":\"result\",\"id\":$id,\"ok\":false,\"reason\":\"read-only\",\"out\":\"\"}"
+        return 0
+    fi
+    if [ -r "$PENDING_ID_FILE" ]; then
+        log "PET asked to run another command while one is waiting; declined."
+        send "{\"t\":\"result\",\"id\":$id,\"ok\":false,\"reason\":\"busy\",\"out\":\"\"}"
+        return 0
+    fi
+    printf '%s\n' "$id" >"$PENDING_ID_FILE"
+    printf '%s\n' "$cmd" >"$PENDING_CMD_FILE"
+    log "PET wants to run (Ask mode): $cmd"
+    log "Type y and press Return to run it, or n to decline."
+}
+
+run_pending_command() {
+    local id cmd out rc
+    [ -r "$PENDING_ID_FILE" ] && [ -r "$PENDING_CMD_FILE" ] || return 0
+    IFS= read -r id <"$PENDING_ID_FILE"
+    cmd=$(cat "$PENDING_CMD_FILE")
+    clear_pending_run
+    valid_json_id "$id" || id=null
+    log "> $cmd"
+    if command -v timeout >/dev/null 2>&1; then
+        out=$(timeout 30 /bin/sh -c "$cmd" </dev/null 2>&1 3>&- | head -c 16384); rc=$?
+    else
+        out=$(/bin/sh -c "$cmd" </dev/null 2>&1 3>&- | head -c 16384); rc=$?
+    fi
+    local ok=false
+    [ "$rc" -eq 0 ] && ok=true
+    [ -n "$out" ] && printf '%s\n' "$out"
+    send "{\"t\":\"result\",\"id\":$id,\"ok\":$ok,\"out\":$(jstr "$out")}"
+    send "{\"t\":\"log\",\"text\":$(jstr "$cmd"),\"ok\":$ok}"
 }
 
 valid_pet_url() {
@@ -407,7 +702,7 @@ open_url() {
 }
 
 handle_play() {
-    local line=$1 kind title url direct item
+    local line=$1 kind title url direct item open rest hostport host port path lp
     kind=$(json_str kind "$line")
     title=$(json_str title "$line")
     url=$(json_str url "$line")
@@ -419,8 +714,19 @@ handle_play() {
         return 0
     fi
     if [ "$kind" = game ]; then
-        log "opening $title in your browser (RomM web player via the PET)"
-        open_url "$url"
+        open=$url
+        rest=${url#http://}
+        hostport=${rest%%/*}
+        path="/${rest#*/}"
+        case "$hostport" in
+            *:*) host=${hostport%%:*}; port=${hostport#*:} ;;
+            *) host=$hostport; port=80 ;;
+        esac
+        if [ "$host" != "127.0.0.1" ] && lp=$(start_game_proxy "$host" "$port"); then
+            open="http://127.0.0.1:${lp}${path}"
+        fi
+        log "opening $title in your browser (RomM web player via the PET, $open)"
+        open_url "$open"
         [ -n "$direct" ] && log "if it doesn't load, RomM itself: $direct"
         return 0
     fi
@@ -432,8 +738,41 @@ handle_play() {
     send "{\"t\":\"progress\",\"item\":$(jstr "$item"),\"pos\":0,\"paused\":false,\"state\":\"handoff\"}"
 }
 
+handle_voice_record() {
+    local wav="$STATE_DIR/voice.wav" rec_pid b64
+    rm -f "$wav"
+    if [ "$OS" = linux ] && command -v arecord >/dev/null 2>&1; then
+        log "recording (press Return to stop, max 15 s)..."
+        arecord -q -f S16_LE -r 16000 -c 1 -d 15 "$wav" </dev/null >/dev/null 2>&1 3>&- &
+        rec_pid=$!
+    elif command -v rec >/dev/null 2>&1; then
+        log "recording (press Return to stop, max 15 s)..."
+        rec -q -r 16000 -c 1 -b 16 -e signed-integer "$wav" trim 0 15 </dev/null >/dev/null 2>&1 3>&- &
+        rec_pid=$!
+    else
+        log "voice needs arecord (Linux) or sox/rec (macOS: brew install sox). Use c to type instead."
+        return 0
+    fi
+    IFS= read -r _ || true
+    kill -INT "$rec_pid" 2>/dev/null || true
+    wait "$rec_pid" 2>/dev/null || true
+    if [ ! -s "$wav" ]; then
+        rm -f "$wav"
+        log "nothing recorded."
+        return 0
+    fi
+    b64=$(base64 <"$wav" 2>/dev/null | tr -d '\r\n')
+    rm -f "$wav"
+    if [ -z "$b64" ]; then
+        log "couldn't encode voice clip."
+        return 0
+    fi
+    send "{\"t\":\"voice\",\"wav\":\"$b64\"}"
+    log "sent voice clip to $(get_navi)..."
+}
+
 handle() {
-    local line=$1 t id
+    local line=$1 t what
     t=$(json_str t "$line")
     case "$t" in
         pet) log "operator: $(json_str operator "$line")" ;;
@@ -451,16 +790,33 @@ handle() {
         alice) handle_alice "$line" ;;
         run) handle_run "$line" ;;
         scan) do_scan ;;
-        ask) log "PET asks for $(json_str what "$line") access. This client can't grant it and stays in Read mode (see README.txt)." ;;
+        ask)
+            what=$(json_str what "$line")
+            case "$what" in
+                net) log "PET asks to share this computer's Internet. Press n and Return to allow it." ;;
+                full) log "PET asks for Ask/Full access. Press a and Return to allow confirmed commands (y/n per command)." ;;
+                *) log "PET asks for $what access (not supported on Mac/Linux; see README.txt)." ;;
+            esac ;;
+        drop)
+            what=$(json_str what "$line")
+            if [ "$what" = "net" ]; then
+                set_net 0
+                kill_tunnels
+                log "PET turned off Share PC Internet."
+            elif [ "$what" = "full" ]; then
+                set_mode read
+                decline_pending_run read-only
+                log "PET switched back to Read mode."
+            fi ;;
         agent_more)
-            send '{"t":"agent_more","yes":false}'
-            log "$(get_navi) wanted more steps; declined (no commands run here)." ;;
+            if [ "$(get_mode)" = "ask" ]; then
+                send '{"t":"agent_more","yes":true}'
+            else
+                send '{"t":"agent_more","yes":false}'
+                log "$(get_navi) wanted more steps; declined (Read mode)."
+            fi ;;
         agent_stop) log "$(get_navi) stopped early: $(json_str why "$line")" ;;
-        net_open)
-            id=$(json_raw id "$line")
-            valid_json_id "$id" || id=null
-            send "{\"t\":\"net_fail\",\"id\":$id}"
-            log "PET asked to share this computer's Internet; the Mac/Linux client doesn't do that (see README.txt)." ;;
+        net_open) handle_net_open "$line" ;;
         play) handle_play "$line" ;;
         jackout)
             log "PET says jack out: $(json_str why "$line")"
@@ -481,10 +837,16 @@ reader_loop() {
 # ---- keyboard ----------------------------------------------------------------
 
 show_help() {
-    log "keys: c = say something to $(get_navi)   s = scan again   h = this help   q = jack out"
+    local m n
+    m=$(get_mode)
+    n=$(get_net)
+    log "mode: $m   share internet: $([ "$n" = "1" ] && echo on || echo off)"
+    log "keys: c = chat with $(get_navi)   v = voice   s = scan   a = toggle Ask/Read   n = toggle Share Internet   h = help   q = jack out"
 }
 
 cleanup_state() {
+    kill_tunnels
+    [ -n "$GAME_PROXY_PID" ] && kill "$GAME_PROXY_PID" 2>/dev/null || true
     [ -n "${STATE_DIR:-}" ] && rm -rf "$STATE_DIR" 2>/dev/null || true
 }
 
@@ -502,6 +864,12 @@ keyboard_loop() {
     local key text
     while printf '> '; IFS= read -r key; do
         case "$key" in
+            y|Y)
+                if [ -r "$PENDING_ID_FILE" ]; then
+                    run_pending_command
+                else
+                    log "no command waiting (h for help)"
+                fi ;;
             c|C)
                 printf 'to %s: ' "$(get_navi)"
                 IFS= read -r text || break
@@ -509,7 +877,35 @@ keyboard_loop() {
                     send "{\"t\":\"chat\",\"text\":$(jstr "$text")}"
                     log "you: $text"
                 fi ;;
+            v|V) handle_voice_record ;;
             s|S) do_scan ;;
+            a|A)
+                if [ "$(get_mode)" = "ask" ]; then
+                    set_mode read
+                    decline_pending_run read-only
+                    send_state
+                    log "Read mode: commands from the PET will be declined."
+                else
+                    set_mode ask
+                    send_state
+                    log "Ask mode: commands from the PET will prompt [y/N] here before running."
+                fi ;;
+            n|N)
+                if [ -r "$PENDING_ID_FILE" ]; then
+                    decline_pending_run declined
+                    log "command declined."
+                elif [ "$(get_net)" = "1" ]; then
+                    set_net 0
+                    kill_tunnels
+                    send_state
+                    log "stopped sharing this computer's Internet."
+                elif ! command -v python3 >/dev/null 2>&1; then
+                    log "Share PC Internet needs python3 on this computer."
+                else
+                    set_net 1
+                    send_state
+                    log "sharing this computer's Internet with the PET."
+                fi ;;
             h|H|'?') show_help ;;
             q|Q) shutdown_now ;;
             '') ;;
@@ -527,7 +923,14 @@ main() {
     fi
     STATE_DIR=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/jackin-sh.XXXXXX")
     NAVI_FILE="$STATE_DIR/navi"
+    MODE_FILE="$STATE_DIR/mode"
+    NET_FILE="$STATE_DIR/net"
+    PENDING_ID_FILE="$STATE_DIR/pending.id"
+    PENDING_CMD_FILE="$STATE_DIR/pending.cmd"
     printf '%s\n' "$NAVI" >"$NAVI_FILE"
+    printf 'read\n' >"$MODE_FILE"
+    printf '0\n' >"$NET_FILE"
+    : >"$STATE_DIR/tunnels.pids"
 
     if ! { ifconfig 2>/dev/null || ip -4 addr 2>/dev/null; } | grep -q '10\.55\.0\.'; then
         log "no 10.55.0.x address on this computer yet; the PET's network link may still be coming up."

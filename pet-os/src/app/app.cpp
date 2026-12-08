@@ -20,6 +20,7 @@
 #include "model/chip_registry.h"
 #include "model/navi.h"
 #include "platform/process.h"
+#include "platform/worker_pool.h"
 #include "model/pet_config.h"
 #include "pet_services.h"
 #include "view/chips/jack_in_view.h"
@@ -420,17 +421,17 @@ void install_chips(viewmodel::AliceViewModel& vm, view::AliceView& view, const m
         view.add_chip_view(index, std::move(chip_view));
     };
     add("voice", std::make_unique<viewmodel::chips::VoiceChip>(config),
-        std::make_unique<view::VoiceView>(root, fonts, art_dir));
+        std::make_unique<view::VoiceView>(root, fonts, view.alice_home(), view.icon_mic()));
     add("terminal", std::make_unique<viewmodel::chips::TerminalChip>(config),
         std::make_unique<view::TerminalView>(root, fonts));
     add("jellyfin", std::make_unique<viewmodel::chips::JellyfinChip>(config),
-        std::make_unique<view::JellyfinView>(root, fonts, art_dir));
+        std::make_unique<view::JellyfinView>(root, fonts, art_dir, view.icon_check()));
     add("remote", std::make_unique<viewmodel::chips::RemoteChip>(config),
         std::make_unique<view::RemoteView>(root, fonts));
     add("retro", std::make_unique<viewmodel::chips::RetroChip>(config),
         std::make_unique<view::RetroView>(root, fonts));
     add("lan-tech", std::make_unique<viewmodel::chips::LanTechChip>(config),
-        std::make_unique<view::LanTechView>(root, fonts, art_dir));
+        std::make_unique<view::LanTechView>(root, fonts, view.icon_check()));
     add("jack-in", std::make_unique<viewmodel::chips::JackInChip>(config),
         std::make_unique<view::JackInView>(root, fonts));
 }
@@ -1067,6 +1068,7 @@ int Application::run() {
             g_jack_keys = nullptr;
             g_pc_operating = false;
             g_jack_blanked = false;
+            platform::worker_pool::shutdown();
         }
     } shutdown_guard{view_model};
 

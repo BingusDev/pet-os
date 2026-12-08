@@ -15,7 +15,8 @@ namespace view {
 // JELLYFIN screens from mockups/media.html: 1 library, 2 episodes, 3 playing, 4 resume.
 class JellyfinView : public ChipView {
 public:
-    JellyfinView(lv_obj_t* root, const AliceFonts& fonts, const std::filesystem::path& art_dir);
+    JellyfinView(lv_obj_t* root, const AliceFonts& fonts, const std::filesystem::path& art_dir,
+                 const ImageAsset& icon_check);
     ~JellyfinView() override;
     lv_obj_t* screen() const override { return frame_.screen; }
     void render(const viewmodel::ChipModule& chip) override;
@@ -28,7 +29,7 @@ private:
 
     AliceFonts fonts_;
     ChipFrame frame_;
-    ImageAsset check_{};
+    const ImageAsset& check_;
     ImageAsset play_{};
     lv_obj_t* body_{nullptr};
 

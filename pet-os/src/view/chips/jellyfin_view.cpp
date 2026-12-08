@@ -33,10 +33,10 @@ std::string episode_label(const JellyfinChip::Item& item) {
 
 } // namespace
 
-JellyfinView::JellyfinView(lv_obj_t* root, const AliceFonts& fonts, const std::filesystem::path& art_dir)
-    : fonts_(fonts) {
+JellyfinView::JellyfinView(lv_obj_t* root, const AliceFonts& fonts, const std::filesystem::path& art_dir,
+                           const ImageAsset& icon_check)
+    : fonts_(fonts), check_(icon_check) {
     frame_ = make_chip_frame(root, kJfTheme, fonts_);
-    load_png(art_dir / "icon-check.png", check_);
     load_png(art_dir / "icon-play.png", play_);
     body_ = layer(frame_.body, 0, 0, 320, 139);
 

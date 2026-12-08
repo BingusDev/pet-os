@@ -22,6 +22,7 @@
 #include "viewmodel/chips/lan_tech_chip.h"
 #include "viewmodel/chips/jack_in_chip.h"
 #include "platform/jack_link.h"
+#include "platform/media_relay.h"
 #include "platform/net.h"
 #include "platform/device_status.h"
 #include "viewmodel/chips/remote_chip.h"
@@ -2061,6 +2062,133 @@ void test_audit_regressions() {
     }
 }
 
+void test_media_relay_websocket() {
+    using platform::jack::MediaRelay;
+
+    // 1. Standard HTTP response head rewrite keeps relative Location and strips Secure/Domain.
+    const std::string rewritten = MediaRelay::rewrite_response_head(
+        "HTTP/1.1 302 Found\r\n"
+        "Location: https://romm.example/rom/1?play=1\r\n"
+        "Set-Cookie: sid=abc; Secure; Domain=romm.example; SameSite=None; Path=/\r\n"
+        "Strict-Transport-Security: max-age=31536000\r\n"
+        "Connection: keep-alive\r\n\r\n",
+        "https://romm.example");
+    CHECK(rewritten.find("Location: /rom/1?play=1\r\n") != std::string::npos);
+    CHECK(rewritten.find("Set-Cookie: sid=abc; SameSite=Lax; Path=/\r\n") != std::string::npos);
+    CHECK(rewritten.find("Strict-Transport-Security") == std::string::npos);
+    CHECK(rewritten.find("Connection: close\r\n\r\n") != std::string::npos);
+
+    // 2. End-to-end WebSocket Upgrade + bidirectional tunnel through MediaRelay.
+    const int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(srv >= 0);
+    int one = 1;
+    ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    CHECK(::listen(srv, 4) == 0);
+    socklen_t len = sizeof(addr);
+    CHECK(::getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const int mock_port = ntohs(addr.sin_port);
+    const std::string origin = "http://127.0.0.1:" + std::to_string(mock_port);
+
+    std::string seen_req;
+    std::string seen_payload;
+    std::thread mock_server([&]() {
+        const int c = ::accept(srv, nullptr, nullptr);
+        if (c < 0) return;
+        timeval tv{5, 0};
+        ::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        seen_req = read_until(c, "\r\n\r\n");
+        const std::string reply =
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
+            "Set-Cookie: io=123; Secure; SameSite=None; Path=/\r\n"
+            "\r\n";
+        ::send(c, reply.data(), reply.size(), 0);
+        seen_payload = read_until(c, "PING_WS_FRAME");
+        const std::string pong = "PONG_WS_FRAME";
+        ::send(c, pong.data(), pong.size(), 0);
+        // Wait briefly for client to read before closing cleanly.
+        char drain[16];
+        ::recv(c, drain, sizeof(drain), 0);
+        ::close(c);
+    });
+
+    const int relay_port = 49000 + (::getpid() % 1000);
+    MediaRelay relay;
+    CHECK(relay.start("127.0.0.1", relay_port).empty());
+    const std::string gate = relay.set_site(origin, {"Authorization: Bearer romm-secret"}, "/rom/42");
+    CHECK(gate.rfind("/__pet/", 0) == 0);
+    const auto q = gate.find('?');
+    CHECK(q != std::string::npos);
+    const std::string token = gate.substr(7, q - 7);
+
+    // Without the gate cookie, WebSocket upgrades must be rejected (403).
+    {
+        const int c = dial(relay_port);
+        CHECK(c >= 0);
+        const std::string unauth =
+            "GET /ws/socket.io/?EIO=4&transport=websocket HTTP/1.1\r\n"
+            "Host: 127.0.0.1:" + std::to_string(relay_port) + "\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n\r\n";
+        ::send(c, unauth.data(), unauth.size(), 0);
+        const std::string status = read_until(c, "\r\n");
+        CHECK(status.rfind("HTTP/1.1 403", 0) == 0);
+        ::close(c);
+    }
+
+    // With the gate cookie, WebSocket upgrades tunnel bidirectionally with auth + origin rewrite.
+    {
+        const int c = dial(relay_port);
+        CHECK(c >= 0);
+        const std::string ws_req =
+            "GET /ws/socket.io/?EIO=4&transport=websocket HTTP/1.1\r\n"
+            "Host: 127.0.0.1:" + std::to_string(relay_port) + "\r\n"
+            "Origin: http://127.0.0.1:" + std::to_string(relay_port) + "\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            "Sec-WebSocket-Version: 13\r\n"
+            "Cookie: pet-os_relay=" + token + "; csrftoken=abc\r\n\r\n";
+        ::send(c, ws_req.data(), ws_req.size(), 0);
+        const std::string resp_head = read_until(c, "\r\n\r\n");
+        CHECK(resp_head.rfind("HTTP/1.1 101 Switching Protocols\r\n", 0) == 0);
+        CHECK(resp_head.find("Upgrade: websocket\r\n") != std::string::npos);
+        CHECK(resp_head.find("Connection: Upgrade\r\n") != std::string::npos);
+        CHECK(resp_head.find("Connection: close") == std::string::npos);
+        CHECK(resp_head.find("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n") != std::string::npos);
+        CHECK(resp_head.find("Set-Cookie: io=123; SameSite=Lax; Path=/\r\n") != std::string::npos);
+
+        const std::string ping = "PING_WS_FRAME";
+        ::send(c, ping.data(), ping.size(), 0);
+        CHECK(read_until(c, "PONG_WS_FRAME") == "PONG_WS_FRAME");
+        ::close(c);
+    }
+
+    if (mock_server.joinable()) mock_server.join();
+    ::close(srv);
+    for (int i = 0; i < 100 && relay.active() > 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(relay.active() == 0);
+    relay.stop();
+
+    CHECK(seen_req.rfind("GET /ws/socket.io/?EIO=4&transport=websocket HTTP/1.1\r\n", 0) == 0);
+    CHECK(seen_req.find("Authorization: Bearer romm-secret\r\n") != std::string::npos);
+    CHECK(seen_req.find("Origin: " + origin + "\r\n") != std::string::npos);
+    CHECK(seen_req.find("Upgrade: websocket\r\n") != std::string::npos);
+    CHECK(seen_req.find("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n") != std::string::npos);
+    CHECK(seen_req.find("Cookie: csrftoken=abc\r\n") != std::string::npos);
+    CHECK(seen_req.find("pet-os_relay") == std::string::npos);
+    CHECK(seen_payload == "PING_WS_FRAME");
+}
+
 int main() {
     // Nothing here may write to the real home folder (Jack In reports, trusted PCs).
     const std::filesystem::path home = std::filesystem::temp_directory_path() / "pet-os-tests-home";
@@ -2116,6 +2244,7 @@ int main() {
         {"http_download_streams_to_disk", test_http_download_streams_to_disk},
         {"jack_line_server", test_jack_line_server},
         {"jack_relay", test_jack_relay},
+        {"media_relay_websocket", test_media_relay_websocket},
         {"http_status_line", test_http_status_line},
         {"audit_regressions", test_audit_regressions},
     };

@@ -120,7 +120,9 @@ credentials itself; the PC never sees the Jellyfin API key or the RomM token.
 - `http://10.55.0.1:7345/__pet/<token>?go=<path>`: sets an HttpOnly cookie and
   redirects to `<path>`; every request with that cookie is forwarded to RomM's
   origin (Bearer token added, `Secure`/`Domain` stripped from cookies, `Location`
-  made relative). WebSockets are not relayed (RomM shows a harmless banner).
+  made relative). `Upgrade: websocket` requests are tunneled bidirectionally to
+  the upstream origin (`ws://` over TCP or `wss://` via `openssl s_client`,
+  respecting Share PC Internet proxy settings).
 - Tokens are 128-bit random and die with the link. Ports: `[jackin] media_port`
   (default 7344) and `media_port + 1`.
 

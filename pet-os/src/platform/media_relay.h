@@ -12,14 +12,17 @@ namespace platform::jack {
 
 // A small HTTP reverse proxy on the Jack In link (10.55.0.1 only), so the PC can
 // play the PET's media without holding the PET's server credentials.
-// Upstream requests are made by curl (http or https, Range passed through, body
-// streamed back as is); the credentials are added on the PET and never leave it.
+// Upstream HTTP requests are made by curl (http or https, Range passed through,
+// body streamed back as is); site WebSocket upgrades (Upgrade: websocket) are
+// tunneled directly (TCP or openssl s_client for https). Credentials are added
+// on the PET and never leave it.
 //
 // Two kinds of route:
 //  - files: GET/HEAD /m/<token>/<name> -> one upstream URL (Jellyfin streams).
 //  - site:  a whole upstream origin (RomM's web player). The PC opens
 //    /__pet/<token>?go=<path>, which sets a cookie and redirects to <path>;
-//    every request carrying that cookie is forwarded to the origin.
+//    every request (including WebSockets) carrying that cookie is forwarded to
+//    the origin.
 // Tokens are 128-bit random and live until stop() (the link drops).
 class MediaRelay {
 public:

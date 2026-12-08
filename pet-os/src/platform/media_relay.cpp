@@ -7,7 +7,9 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -41,6 +43,17 @@ int make_pipe(int fds[2]) {
     return ::pipe2(fds, O_CLOEXEC);
 #else
     if (::pipe(fds) != 0) return -1;
+    ::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    ::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    return 0;
+#endif
+}
+
+int make_socketpair(int fds[2]) {
+#ifdef __linux__
+    return ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds);
+#else
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return -1;
     ::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
     ::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
     return 0;
@@ -211,6 +224,231 @@ bool read_request(int fd, Request& req, std::string& rest) {
     return true;
 }
 
+std::string filter_site_cookies(const std::string& cookie_header) {
+    std::string kept;
+    std::istringstream parts(cookie_header);
+    std::string part;
+    while (std::getline(parts, part, ';')) {
+        part = trim(part);
+        if (part.empty() || part.rfind(std::string(kCookie) + "=", 0) == 0) continue;
+        kept += (kept.empty() ? "" : "; ") + part;
+    }
+    return kept;
+}
+
+bool parse_origin(const std::string& origin, bool& tls, std::string& host, int& port, std::string& host_header) {
+    int default_port = 80;
+    std::string rest;
+    if (origin.rfind("https://", 0) == 0) {
+        tls = true;
+        default_port = 443;
+        rest = origin.substr(8);
+    } else if (origin.rfind("http://", 0) == 0) {
+        tls = false;
+        default_port = 80;
+        rest = origin.substr(7);
+    } else {
+        return false;
+    }
+    const auto slash = rest.find('/');
+    if (slash != std::string::npos) rest = rest.substr(0, slash);
+    if (rest.empty() || rest.find_first_of(" \t\r\n") != std::string::npos) return false;
+    port = default_port;
+    if (rest[0] == '[') {
+        const auto rb = rest.find(']');
+        if (rb == std::string::npos) return false;
+        host = rest.substr(1, rb - 1);
+        if (rb + 1 < rest.size()) {
+            if (rest[rb + 1] != ':') return false;
+            port = std::atoi(rest.substr(rb + 2).c_str());
+        }
+    } else {
+        const auto colon = rest.rfind(':');
+        if (colon != std::string::npos) {
+            host = rest.substr(0, colon);
+            port = std::atoi(rest.substr(colon + 1).c_str());
+        } else {
+            host = rest;
+        }
+    }
+    if (host.empty() || port <= 0 || port > 65535) return false;
+    const std::string bracketed = host.find(':') != std::string::npos ? ("[" + host + "]") : host;
+    host_header = (port == default_port) ? bracketed : (bracketed + ":" + std::to_string(port));
+    return true;
+}
+
+bool host_bypasses_proxy(const std::string& host) {
+    const std::string h = lower(host);
+    if (h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "10.55.0.1") return true;
+    if (h.size() > 7 && h.compare(h.size() - 7, 7, ".ts.net") == 0) return true;
+    in_addr v4{};
+    if (::inet_pton(AF_INET, h.c_str(), &v4) == 1) {
+        const uint32_t ip = ntohl(v4.s_addr);
+        if ((ip & 0xFF000000u) == 0x7F000000u) return true;  // 127.0.0.0/8
+        if ((ip & 0xFF000000u) == 0x0A000000u) return true;  // 10.0.0.0/8
+        if ((ip & 0xFFF00000u) == 0xAC100000u) return true;  // 172.16.0.0/12
+        if ((ip & 0xFFFF0000u) == 0xC0A80000u) return true;  // 192.168.0.0/16
+        if ((ip & 0xFFC00000u) == 0x64400000u) return true;  // 100.64.0.0/10 (Tailscale CGNAT)
+    }
+    return false;
+}
+
+int connect_tcp_timeout(const std::string& host, int port, int timeout_ms) {
+    addrinfo hints{};
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;
+    addrinfo* res = nullptr;
+    const std::string port_s = std::to_string(port);
+    if (::getaddrinfo(host.c_str(), port_s.c_str(), &hints, &res) != 0 || !res) return -1;
+    int fd = -1;
+    for (addrinfo* p = res; p; p = p->ai_next) {
+        int s = ::socket(p->ai_family, p->ai_socktype | SOCK_CLOEXEC, p->ai_protocol);
+        if (s < 0) continue;
+        set_nonblocking(s);
+        int rc = ::connect(s, p->ai_addr, p->ai_addrlen);
+        if (rc == 0) {
+            fd = s;
+            break;
+        }
+        if (errno == EINPROGRESS) {
+            pollfd pfd{s, POLLOUT, 0};
+            const int pr = ::poll(&pfd, 1, timeout_ms);
+            if (pr > 0) {
+                int so_err = 0;
+                socklen_t len = sizeof(so_err);
+                if (::getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &len) == 0 && so_err == 0) {
+                    fd = s;
+                    break;
+                }
+            }
+        }
+        ::close(s);
+    }
+    ::freeaddrinfo(res);
+    if (fd >= 0) {
+        int one = 1;
+        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    }
+    return fd;
+}
+
+bool tunnel_via_http_proxy(int fd, const std::string& host, int port, int timeout_ms) {
+    const std::string target = (host.find(':') != std::string::npos ? ("[" + host + "]") : host) + ":" + std::to_string(port);
+    const std::string req = "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n\r\n";
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    size_t off = 0;
+    while (off < req.size()) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) return false;
+        pollfd pfd{fd, POLLOUT, 0};
+        if (::poll(&pfd, 1, static_cast<int>(left)) <= 0) return false;
+        const ssize_t n = ::send(fd, req.data() + off, req.size() - off, MSG_NOSIGNAL);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (n <= 0) return false;
+        off += static_cast<size_t>(n);
+    }
+    std::string reply;
+    char buf[1024];
+    while (reply.find("\r\n\r\n") == std::string::npos) {
+        if (reply.size() > 8192) return false;
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) return false;
+        pollfd pfd{fd, POLLIN, 0};
+        if (::poll(&pfd, 1, static_cast<int>(left)) <= 0) return false;
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (n <= 0) return false;
+        reply.append(buf, static_cast<size_t>(n));
+    }
+    const auto crlf = reply.find("\r\n");
+    const std::string status = crlf == std::string::npos ? reply : reply.substr(0, crlf);
+    return status.find(" 200") != std::string::npos;
+}
+
+std::string rewrite_head_impl(const std::string& head, const std::string& origin, bool websocket) {
+    std::istringstream lines(head);
+    std::string line;
+    std::string out;
+    bool first = true;
+    while (std::getline(lines, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        if (first) {
+            out += line + "\r\n";
+            first = false;
+            continue;
+        }
+        const auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        const std::string name = lower(trim(line.substr(0, colon)));
+        std::string value = trim(line.substr(colon + 1));
+        if (name == "strict-transport-security" || name == "alt-svc" || name == "content-security-policy") {
+            continue;
+        }
+        if (!websocket && (name == "connection" || name == "keep-alive")) {
+            continue;
+        }
+        if (name == "location" && !origin.empty() && value.rfind(origin, 0) == 0 &&
+            (value.size() == origin.size() || value[origin.size()] == '/' || value[origin.size()] == '?' ||
+             value[origin.size()] == '#')) {
+            value = value.substr(origin.size());
+            if (value.empty() || value[0] != '/') value = "/" + value;
+        }
+        if (name == "set-cookie") {
+            // The PC talks plain http to the PET: Secure cookies would be dropped.
+            std::string kept;
+            std::istringstream attrs(value);
+            std::string attr;
+            bool first_attr = true;
+            while (std::getline(attrs, attr, ';')) {
+                attr = trim(attr);
+                const std::string l = lower(attr);
+                if (!first_attr && (l == "secure" || l == "partitioned" || l.rfind("domain=", 0) == 0)) continue;
+                if (!first_attr && l == "samesite=none") attr = "SameSite=Lax";
+                kept += (first_attr ? "" : "; ") + attr;
+                first_attr = false;
+            }
+            value = kept;
+        }
+        out += line.substr(0, colon) + ": " + value + "\r\n";
+    }
+    return websocket ? (out + "\r\n") : (out + "Connection: close\r\n\r\n");
+}
+
+bool is_ip_literal(const std::string& host) {
+    in_addr v4{};
+    in6_addr v6{};
+    return ::inet_pton(AF_INET, host.c_str(), &v4) == 1 || ::inet_pton(AF_INET6, host.c_str(), &v6) == 1;
+}
+
+std::string strip_crlf(const std::string& v) {
+    std::string out;
+    out.reserve(v.size());
+    for (char c : v) {
+        if (c != '\r' && c != '\n' && c != '\0') out += c;
+    }
+    return out;
+}
+
+void reap_child(pid_t pid) {
+    ::kill(pid, SIGTERM);
+    int status = 0;
+    bool reaped = false;
+    const auto kill_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (std::chrono::steady_clock::now() < kill_deadline) {
+        const pid_t wr = ::waitpid(pid, &status, WNOHANG);
+        if (wr == pid || (wr < 0 && errno != EINTR)) {
+            reaped = true;
+            break;
+        }
+        if (wr == 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!reaped) {
+        ::kill(pid, SIGKILL);
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
+}
+
 } // namespace
 
 struct MediaRelay::State {
@@ -235,6 +473,8 @@ struct MediaRelay::State {
     void handle(int fd);
     void forward(int fd, const Request& req, const std::string& url, const std::vector<std::string>& extra,
                  bool site, const std::string& origin);
+    void forward_websocket(int fd, const Request& req, const std::string& rest, const std::string& origin,
+                           const std::vector<std::string>& extra);
 };
 
 MediaRelay::MediaRelay() : state_(std::make_shared<State>()) {}
@@ -430,6 +670,10 @@ void MediaRelay::State::handle(int fd) {
         send_status(fd, 403, "Forbidden");
         return;
     }
+    if (req.method == "GET" && lower(req.header("upgrade")) == "websocket") {
+        forward_websocket(fd, req, rest, origin, headers);
+        return;
+    }
     forward(fd, req, origin + target, headers, true, origin);
 }
 
@@ -459,14 +703,7 @@ void MediaRelay::State::forward(int fd, const Request& req, const std::string& u
     }
     if (site) {
         // Pass the site's own cookies (CSRF) but never the relay's gate cookie.
-        std::string kept;
-        std::istringstream parts(req.header("cookie"));
-        std::string part;
-        while (std::getline(parts, part, ';')) {
-            part = trim(part);
-            if (part.empty() || part.rfind(std::string(kCookie) + "=", 0) == 0) continue;
-            kept += (kept.empty() ? "" : "; ") + part;
-        }
+        const std::string kept = filter_site_cookies(req.header("cookie"));
         if (!kept.empty()) config += config_line("header", "Cookie: " + kept);
     }
 
@@ -625,71 +862,262 @@ void MediaRelay::State::forward(int fd, const Request& req, const std::string& u
     if (cfg_fd >= 0) ::close(cfg_fd);
     if (in_fd >= 0) ::close(in_fd);
     ::close(out[0]);
-    ::kill(pid, SIGTERM);
-    int status = 0;
-    bool reaped = false;
-    const auto kill_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-    while (std::chrono::steady_clock::now() < kill_deadline) {
-        const pid_t wr = ::waitpid(pid, &status, WNOHANG);
-        if (wr == pid || (wr < 0 && errno != EINTR)) {
-            reaped = true;
-            break;
-        }
-        if (wr == 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    if (!reaped) {
-        ::kill(pid, SIGKILL);
-        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    }
+    reap_child(pid);
     if (!head_sent && !client_gone) send_status(fd, 502, "Bad Gateway");
 }
 
-std::string MediaRelay::rewrite_response_head(const std::string& head, const std::string& origin) {
-    std::istringstream lines(head);
-    std::string line;
-    std::string out;
-    bool first = true;
-    while (std::getline(lines, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty()) continue;
-        if (first) {
-            out += line + "\r\n";
-            first = false;
-            continue;
-        }
-        const auto colon = line.find(':');
-        if (colon == std::string::npos) continue;
-        const std::string name = lower(trim(line.substr(0, colon)));
-        std::string value = trim(line.substr(colon + 1));
-        if (name == "connection" || name == "keep-alive" || name == "strict-transport-security" || name == "alt-svc" ||
-            name == "content-security-policy") {
-            continue;
-        }
-        if (name == "location" && !origin.empty() && value.rfind(origin, 0) == 0 &&
-            (value.size() == origin.size() || value[origin.size()] == '/' || value[origin.size()] == '?' ||
-             value[origin.size()] == '#')) {
-            value = value.substr(origin.size());
-            if (value.empty() || value[0] != '/') value = "/" + value;
-        }
-        if (name == "set-cookie") {
-            // The PC talks plain http to the PET: Secure cookies would be dropped.
-            std::string kept;
-            std::istringstream attrs(value);
-            std::string attr;
-            bool first_attr = true;
-            while (std::getline(attrs, attr, ';')) {
-                attr = trim(attr);
-                const std::string l = lower(attr);
-                if (!first_attr && (l == "secure" || l == "partitioned" || l.rfind("domain=", 0) == 0)) continue;
-                if (!first_attr && l == "samesite=none") attr = "SameSite=Lax";
-                kept += (first_attr ? "" : "; ") + attr;
-                first_attr = false;
-            }
-            value = kept;
-        }
-        out += line.substr(0, colon) + ": " + value + "\r\n";
+void MediaRelay::State::forward_websocket(int fd, const Request& req, const std::string& rest,
+                                          const std::string& origin, const std::vector<std::string>& extra) {
+    bool tls = false;
+    std::string host;
+    int port = 0;
+    std::string host_header;
+    if (!parse_origin(origin, tls, host, port, host_header)) {
+        send_status(fd, 502, "Bad Gateway");
+        return;
     }
-    return out + "Connection: close\r\n\r\n";
+
+    const std::string proxy = platform::jack::proxy_url();
+    bool use_proxy = false;
+    std::string proxy_host;
+    int proxy_port = 0;
+    if (!proxy.empty() && !host_bypasses_proxy(host)) {
+        bool proxy_tls = false;
+        std::string proxy_hh;
+        if (parse_origin(proxy, proxy_tls, proxy_host, proxy_port, proxy_hh) && !proxy_tls) {
+            use_proxy = true;
+        }
+    }
+
+    int up_fd = -1;
+    pid_t up_pid = -1;
+    const std::string target_hp =
+        (host.find(':') != std::string::npos ? ("[" + host + "]") : host) + ":" + std::to_string(port);
+
+    if (!tls) {
+        if (use_proxy) {
+            up_fd = connect_tcp_timeout(proxy_host, proxy_port, 10000);
+            if (up_fd >= 0 && !tunnel_via_http_proxy(up_fd, host, port, 10000)) {
+                ::close(up_fd);
+                up_fd = -1;
+            }
+        } else {
+            up_fd = connect_tcp_timeout(host, port, 10000);
+        }
+        if (up_fd < 0) {
+            send_status(fd, 502, "Bad Gateway");
+            return;
+        }
+    } else {
+        int sp[2] = {-1, -1};
+        if (make_socketpair(sp) != 0) {
+            send_status(fd, 500, "Internal Error");
+            return;
+        }
+        std::vector<std::string> args = {
+            "openssl", "s_client", "-quiet", "-no_ign_eof", "-verify_return_error", "-connect", target_hp,
+        };
+        if (is_ip_literal(host)) {
+            args.push_back("-verify_ip");
+            args.push_back(host);
+        } else {
+            args.push_back("-servername");
+            args.push_back(host);
+            args.push_back("-verify_hostname");
+            args.push_back(host);
+        }
+        if (use_proxy) {
+            const std::string proxy_hp =
+                (proxy_host.find(':') != std::string::npos ? ("[" + proxy_host + "]") : proxy_host) + ":" +
+                std::to_string(proxy_port);
+            args.push_back("-proxy");
+            args.push_back(proxy_hp);
+        }
+        std::vector<char*> argv;
+        for (auto& a : args) argv.push_back(a.data());
+        argv.push_back(nullptr);
+        up_pid = ::fork();
+        if (up_pid == 0) {
+            int null_fd = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+            int io_fd = sp[1];
+            if (null_fd >= 0 && null_fd <= 2) {
+                const int moved = ::fcntl(null_fd, F_DUPFD_CLOEXEC, 3);
+                if (moved >= 0) null_fd = moved;
+            }
+            if (io_fd >= 0 && io_fd <= 2) {
+                const int moved = ::fcntl(io_fd, F_DUPFD_CLOEXEC, 3);
+                if (moved >= 0) io_fd = moved;
+            }
+            ::dup2(io_fd, 0);
+            ::dup2(io_fd, 1);
+            if (null_fd >= 0) ::dup2(null_fd, 2);
+            ::execvp("openssl", argv.data());
+            ::_exit(127);
+        }
+        ::close(sp[1]);
+        if (up_pid < 0) {
+            ::close(sp[0]);
+            send_status(fd, 500, "Internal Error");
+            return;
+        }
+        up_fd = sp[0];
+        set_nonblocking(up_fd);
+    }
+
+    std::string to_up = "GET " + strip_crlf(req.target) + " HTTP/1.1\r\n";
+    to_up += "Host: " + host_header + "\r\n";
+    to_up += "Origin: " + strip_crlf(origin) + "\r\n";
+    to_up += "Connection: Upgrade\r\n";
+    to_up += "Upgrade: websocket\r\n";
+    for (const auto& h : extra) to_up += strip_crlf(h) + "\r\n";
+    static const char* kWsPass[] = {
+        "sec-websocket-key", "sec-websocket-version", "sec-websocket-protocol",
+        "sec-websocket-extensions", "user-agent", "accept-language",
+    };
+    for (const auto& h : req.headers) {
+        const std::string name = lower(h.first);
+        if (std::find(std::begin(kWsPass), std::end(kWsPass), name) != std::end(kWsPass)) {
+            to_up += strip_crlf(h.first) + ": " + strip_crlf(h.second) + "\r\n";
+        }
+    }
+    const std::string kept = filter_site_cookies(req.header("cookie"));
+    if (!kept.empty()) to_up += "Cookie: " + strip_crlf(kept) + "\r\n";
+    to_up += "\r\n";
+    if (!rest.empty()) to_up += rest;
+
+    int one = 1;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    timeval zero_tv{0, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zero_tv, sizeof(zero_tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &zero_tv, sizeof(zero_tv));
+    set_nonblocking(fd);
+
+    constexpr size_t kMaxBuf = 64 * 1024;
+    std::string head;
+    std::string to_client;
+    size_t to_up_off = 0;
+    size_t to_client_off = 0;
+    bool head_sent = false;
+    bool client_eof = false;
+    bool up_eof = false;
+    bool client_err = false;
+    bool up_err = false;
+    const auto handshake_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    char buf[16 * 1024];
+
+    while (!stopping && !client_err && !up_err) {
+        if (up_eof && to_client_off >= to_client.size()) break;
+        if (client_eof && to_up_off >= to_up.size()) break;
+        if (!head_sent && std::chrono::steady_clock::now() >= handshake_deadline) break;
+
+        pollfd p[2] = {
+            {-1, 0, 0},
+            {-1, 0, 0},
+        };
+        if (!client_eof && (to_up.size() - to_up_off) < kMaxBuf) p[0].events |= POLLIN;
+        if (to_client_off < to_client.size()) p[0].events |= POLLOUT;
+        if (!up_eof && (to_client.size() - to_client_off) < kMaxBuf) p[1].events |= POLLIN;
+        if (!up_eof && to_up_off < to_up.size()) p[1].events |= POLLOUT;
+        if (p[0].events != 0) p[0].fd = fd;
+        if (p[1].events != 0) p[1].fd = up_fd;
+        if (p[0].fd < 0 && p[1].fd < 0) break;
+
+        const int r = ::poll(p, 2, 1000);
+        if (r < 0 && errno != EINTR) break;
+        if (r <= 0) continue;
+
+        if (p[0].revents & POLLOUT) {
+            while (to_client_off < to_client.size()) {
+                const ssize_t n =
+                    ::send(fd, to_client.data() + to_client_off, to_client.size() - to_client_off, MSG_NOSIGNAL);
+                if (n > 0) {
+                    to_client_off += static_cast<size_t>(n);
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) continue;
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                client_err = true;
+                break;
+            }
+            if (to_client_off >= to_client.size()) {
+                to_client.clear();
+                to_client_off = 0;
+            } else if (to_client_off >= 16384) {
+                to_client.erase(0, to_client_off);
+                to_client_off = 0;
+            }
+        }
+
+        if (p[1].revents & POLLOUT) {
+            while (to_up_off < to_up.size()) {
+                const ssize_t n =
+                    ::send(up_fd, to_up.data() + to_up_off, to_up.size() - to_up_off, MSG_NOSIGNAL);
+                if (n > 0) {
+                    to_up_off += static_cast<size_t>(n);
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) continue;
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                up_err = true;
+                break;
+            }
+            if (to_up_off >= to_up.size()) {
+                to_up.clear();
+                to_up_off = 0;
+            } else if (to_up_off >= 16384) {
+                to_up.erase(0, to_up_off);
+                to_up_off = 0;
+            }
+        }
+
+        if (!client_eof && (p[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n > 0) {
+                to_up.append(buf, static_cast<size_t>(n));
+            } else if (n == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+                client_eof = true;
+            }
+        }
+
+        if (!up_eof && (p[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            const ssize_t n = ::recv(up_fd, buf, sizeof(buf), 0);
+            if (n > 0) {
+                if (head_sent) {
+                    to_client.append(buf, static_cast<size_t>(n));
+                } else {
+                    head.append(buf, static_cast<size_t>(n));
+                    const auto end = head.find("\r\n\r\n");
+                    if (end != std::string::npos) {
+                        const auto crlf = head.find("\r\n");
+                        const std::string status = crlf == std::string::npos ? head : head.substr(0, crlf);
+                        const bool is_101 = status.find(" 101") != std::string::npos;
+                        to_client += rewrite_head_impl(head.substr(0, end + 4), origin, is_101);
+                        to_client.append(head, end + 4, head.size() - end - 4);
+                        head.clear();
+                        head_sent = true;
+                    } else if (head.size() > kMaxHead) {
+                        up_err = true;
+                    }
+                }
+            } else if (n == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+                up_eof = true;
+            }
+        }
+    }
+
+    ::close(up_fd);
+    if (up_pid > 0) reap_child(up_pid);
+    if (!head_sent && !client_eof && !client_err && !stopping) {
+        const int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+        timeval snd_tv{2, 0};
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+        send_status(fd, 502, "Bad Gateway");
+    }
+}
+
+std::string MediaRelay::rewrite_response_head(const std::string& head, const std::string& origin) {
+    return rewrite_head_impl(head, origin, false);
 }
 
 } // namespace platform::jack

@@ -85,9 +85,12 @@ make_image() {
     mkfs.vfat -n PET-OS "$tmp" >/dev/null
     # Copy the app folder's contents to the root of the drive.
     MTOOLS_SKIP_CHECK=1 mcopy -s -i "$tmp" "$APP_DIR"/* ::/
-    # Mac/Linux launchers at the root too; the README is renamed so it does not
+    # Mac/Linux launchers and clients at the root too; the README is renamed so it does not
     # replace the Windows one.
     MTOOLS_SKIP_CHECK=1 mcopy -i "$tmp" "$UNIX_APP_DIR/JackIn.command" "$UNIX_APP_DIR/JackIn.sh" "$UNIX_APP_DIR/jackin-client.sh" ::/
+    if [ -f "$UNIX_APP_DIR/jackin-gui.py" ]; then
+        MTOOLS_SKIP_CHECK=1 mcopy -i "$tmp" "$UNIX_APP_DIR/jackin-gui.py" ::/
+    fi
     MTOOLS_SKIP_CHECK=1 mcopy -i "$tmp" "$UNIX_APP_DIR/README.txt" ::/README-MAC-LINUX.txt
     mv "$tmp" "$IMAGE"
     if command -v sha256sum >/dev/null 2>&1; then

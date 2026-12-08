@@ -54,12 +54,15 @@ jobs:
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build/asan --target pet-os_tests
           ctest --test-dir build/asan --output-on-failure
-      - name: Jack In client tests (Mac/Linux client)
-        run: bash pet-os/jackin/test/unix/run-tests.sh
+      - name: Jack In client tests (Mac/Linux client + GUI helpers)
+        run: |
+          bash pet-os/jackin/test/unix/run-tests.sh
+          python3 pet-os/jackin/unix/jackin-gui.py --self-test
       - name: Shell scripts
         run: |
           shellcheck -S warning -e SC2034 \
-            pet-os/jackin/unix/jackin-client.sh pet-os/jackin/usb-gadget.sh \
+            pet-os/jackin/unix/jackin-client.sh pet-os/jackin/unix/JackIn.sh \
+            pet-os/jackin/unix/JackIn.command pet-os/jackin/usb-gadget.sh \
             pet-os/jackin/test/unix/run-tests.sh pet-os/libexec/set-clock.sh \
             bin/pet-setup.sh bin/pet-bridge.sh bin/build-device.sh bin/device-day.sh \
             pet-os/deploy.sh

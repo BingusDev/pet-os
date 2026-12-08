@@ -74,8 +74,27 @@ Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinit
 public static class JackInUi {
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern bool SetProcessDPIAware();
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(System.IntPtr hwnd, int attr, ref int val, int size);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    public static extern bool DestroyIcon(System.IntPtr hIcon);
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern System.IntPtr SendMessage(System.IntPtr hWnd, int msg, System.IntPtr wParam, System.IntPtr lParam);
     public static double K = 1.0;
     public static void Aware() { try { SetProcessDPIAware(); } catch { } }
+    public static void DarkTitleBar(System.IntPtr hwnd) {
+        try {
+            int on = 1;
+            if (DwmSetWindowAttribute(hwnd, 20, ref on, sizeof(int)) != 0)
+                DwmSetWindowAttribute(hwnd, 19, ref on, sizeof(int));
+        } catch { }
+    }
+    public static void SetEditMargins(System.IntPtr hwnd, int leftPx, int rightPx) {
+        try {
+            int lp = (leftPx & 0xffff) | ((rightPx & 0xffff) << 16);
+            SendMessage(hwnd, 0x00D3, (System.IntPtr)3, (System.IntPtr)lp); // EM_SETMARGINS
+        } catch { }
+    }
     public static int S(double v) { return (int)System.Math.Round(v * K); }
     public static void B(System.Windows.Forms.Control c, double x, double y, double w, double h) {
         c.SetBounds(S(x), S(y), S(w), S(h));
@@ -387,10 +406,14 @@ $cNet = RGB 0x30 0xa0 0xe8
 $cOut = RGB 0xe8 0x30 0x30
 $cScreen = RGB 0x00 0x08 0x14
 $cGreen = RGB 0x58 0xf8 0x98
-$cPaper = RGB 0xf8 0xf8 0xf8
+$cPaper = RGB 0xee 0xf5 0xff
 $cHint = RGB 0x78 0x98 0xc0
 $cPink = RGB 0xf8 0xa8 0xe0
 $cText = RGB 0xc8 0xe8 0xff
+$cGridBgTop = RGB 0x0d 0x26 0x58
+$cGridBgBot = RGB 0x06 0x16 0x33
+$cGridLine = RGB 0x1a 0x42 0x82
+$cCyanBorder = RGB 0x58 0xc8 0xf8
 
 # --- UI --------------------------------------------------------------------------
 
@@ -404,6 +427,32 @@ $form.StartPosition = 'CenterScreen'
 $form.BackColor = $cNavy
 $form.Font = Vt 16
 $form.KeyPreview = $true
+$form.Add_HandleCreated({ param($ctl, $e) [JackInUi]::DarkTitleBar($ctl.Handle) })
+$script:FormIconHandle = [IntPtr]::Zero
+function Set-FormIcon($img) {
+    if ($null -eq $img) { return }
+    try {
+        $bmp = New-Object System.Drawing.Bitmap -ArgumentList 32, 32
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.Clear($cGridBgBot)
+        $g.InterpolationMode = $(if ($img.Width -le 160) { [System.Drawing.Drawing2D.InterpolationMode]::NearestNeighbor } else { [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic })
+        $sc = [Math]::Min(28.0 / $img.Width, 28.0 / $img.Height)
+        $dw = [int][Math]::Round($img.Width * $sc)
+        $dh = [int][Math]::Round($img.Height * $sc)
+        $g.DrawImage($img, [int]((32 - $dw) / 2), [int]((32 - $dh) / 2), $dw, $dh)
+        $pen = New-Object System.Drawing.Pen -ArgumentList $cCyanBorder, 2
+        $g.DrawRectangle($pen, 1, 1, 29, 29)
+        $pen.Dispose()
+        $g.Dispose()
+        $hIcon = $bmp.GetHicon()
+        $newIcon = [System.Drawing.Icon]::FromHandle($hIcon).Clone()
+        $bmp.Dispose()
+        [void][JackInUi]::DestroyIcon($hIcon)
+        $oldIcon = $form.Icon
+        $form.Icon = $newIcon
+        if ($oldIcon) { $oldIcon.Dispose() }
+    } catch { }
+}
 
 # A blue frame: dark outer edge, light inner bevel (the mockup's .frame).
 function Paint-Frame($panel, $e) {
@@ -413,9 +462,21 @@ function Paint-Frame($panel, $e) {
     $e.Graphics.DrawRectangle($pen, 1, 1, $w - 3, $h - 3)
     $pen.Dispose()
     $in = [JackInUi]::S(7)
-    $bevel = New-Object System.Drawing.Pen -ArgumentList (RGB 0x58 0xc8 0xf8), ([float](2 * $K))
+    $bevel = New-Object System.Drawing.Pen -ArgumentList $cCyanBorder, ([float](2 * $K))
     $e.Graphics.DrawRectangle($bevel, $in, $in, $w - 2 * $in - 1, $h - 2 * $in - 1)
     $bevel.Dispose()
+}
+
+function Paint-PetGrid($g, [int]$w, [int]$h) {
+    $rect = New-Object System.Drawing.Rectangle -ArgumentList 0, 0, $w, $h
+    $grad = New-Object System.Drawing.Drawing2D.LinearGradientBrush -ArgumentList $rect, $cGridBgTop, $cGridBgBot, 90.0
+    $g.FillRectangle($grad, $rect)
+    $grad.Dispose()
+    $step = [Math]::Max(8, [JackInUi]::S(20))
+    $gp = New-Object System.Drawing.Pen -ArgumentList $cGridLine, 1
+    for ($gx = $step; $gx -lt $w; $gx += $step) { $g.DrawLine($gp, $gx, 0, $gx, $h) }
+    for ($gy = $step; $gy -lt $h; $gy += $step) { $g.DrawLine($gp, 0, $gy, $w, $gy) }
+    $gp.Dispose()
 }
 
 function New-Frame($x, $y, $w, $h, $back) {
@@ -499,12 +560,16 @@ $adminLink.BackColor = $cFrame
 $adminLink.Font = Vt 17
 [JackInUi]::B($adminLink, 18, 534, 210, 22)
 $form.Controls.Add($adminLink)
-$footLabel = New-Label 'Voice, Remote and Camera stay in the PET.' 18 578 210 44 (Vt 15) $cHint $cFrame
+$footLabel = New-Label 'Voice and Remote stay in the PET.' 18 578 210 44 (Vt 15) $cHint $cFrame
 
-# Alice's art (alice.png on the drive): cropped to fill a box like CSS object-fit: cover.
+# Alice's art (alice.png on the drive): framed over the PET blueprint grid so the
+# full Navi is visible without cropping off the sides.
 $AliceImg = $null
 $alicePng = Join-Path $Here 'alice.png'
-if (Test-Path $alicePng) { $AliceImg = [System.Drawing.Image]::FromFile($alicePng) }
+if (Test-Path $alicePng) {
+    $AliceImg = [System.Drawing.Image]::FromFile($alicePng)
+    Set-FormIcon $AliceImg
+}
 function Crop-Cover($img, [int]$w, [int]$h, [float]$fx, [float]$fy) {
     if ($null -eq $img) { return $null }
     $w = [JackInUi]::S($w)
@@ -516,16 +581,42 @@ function Crop-Cover($img, [int]$w, [int]$h, [float]$fx, [float]$fy) {
     $sy = ($img.Height - $sh) * $fy
     $bmp = New-Object System.Drawing.Bitmap -ArgumentList $w, $h
     $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $g.InterpolationMode = $(if ($img.Width -le 160) { [System.Drawing.Drawing2D.InterpolationMode]::NearestNeighbor } else { [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic })
     $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
     $g.DrawImage($img, (New-Object System.Drawing.RectangleF -ArgumentList 0, 0, $w, $h), (New-Object System.Drawing.RectangleF -ArgumentList $sx, $sy, $sw, $sh), [System.Drawing.GraphicsUnit]::Pixel)
+    $g.Dispose()
+    return $bmp
+}
+function Render-Portrait($img, [int]$w, [int]$h, [int]$pad = 12) {
+    $pw = [JackInUi]::S($w)
+    $ph = [JackInUi]::S($h)
+    $bmp = New-Object System.Drawing.Bitmap -ArgumentList $pw, $ph
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    Paint-PetGrid $g $pw $ph
+    if ($null -ne $img) {
+        $p = [JackInUi]::S($pad)
+        $aw = [Math]::Max(8, $pw - 2 * $p)
+        $ah = [Math]::Max(8, $ph - 2 * $p)
+        $sc = [Math]::Min($aw / $img.Width, $ah / $img.Height)
+        if ($img.Width -le 160 -and $sc -ge 1.0) { $sc = [Math]::Max(1.0, [Math]::Floor($sc)) }
+        $dw = [int][Math]::Round($img.Width * $sc)
+        $dh = [int][Math]::Round($img.Height * $sc)
+        $dx = [int](($pw - $dw) / 2)
+        $dy = [int](($ph - $dh) / 2)
+        $g.InterpolationMode = $(if ($img.Width -le 160) { [System.Drawing.Drawing2D.InterpolationMode]::NearestNeighbor } else { [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic })
+        $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
+        $g.DrawImage($img, $dx, $dy, $dw, $dh)
+    }
+    $bp = New-Object System.Drawing.Pen -ArgumentList $cCyanBorder, ([float](2 * $K))
+    $g.DrawRectangle($bp, 1, 1, $pw - 3, $ph - 3)
+    $bp.Dispose()
     $g.Dispose()
     return $bmp
 }
 function New-Picture($x, $y, $w, $h, $img) {
     $p = New-Object System.Windows.Forms.PictureBox
     [JackInUi]::B($p, $x, $y, $w, $h)
-    $p.BackColor = RGB 0x20 0x30 0x60
+    $p.BackColor = $cGridBgBot
     $p.SizeMode = 'Normal'
     $p.Image = $img
     $form.Controls.Add($p)
@@ -545,22 +636,36 @@ $askBanner.Visible = $false
 # HOME state
 $hintLabel = New-Label 'pick a chip, or talk to me' 640 84 442 26 (Vt 20) $cHint $cFrame
 $hintLabel.TextAlign = 'MiddleRight'
-$portrait = New-Picture 256 116 230 342 (Crop-Cover $AliceImg 230 342 0.5 0.2)
-$aliceName = New-Label 'ALICE.EXE' 256 458 124 30 (Pix 8) $cPink $cEdge
+$portrait = New-Picture 256 116 230 342 (Render-Portrait $AliceImg 230 342 12)
+$aliceName = New-Label 'ALICE.EXE' 256 458 130 30 (Pix 8) $cPink $cEdge
 $aliceName.TextAlign = 'MiddleRight'
-$aliceStatus = New-Label '' 380 458 106 30 (F 'Segoe UI' 10 ([System.Drawing.FontStyle]::Bold)) $cGreen $cEdge
+$aliceStatus = New-Label '' 386 458 100 30 (Pix 7) $cGreen $cEdge
 $aliceStatus.TextAlign = 'MiddleLeft'
+$aliceStatus.Padding = New-Object System.Windows.Forms.Padding([JackInUi]::S(16), 0, 0, 0)
+$aliceStatus.Add_Paint({
+    param($ctl, $e)
+    $d = [Math]::Max(5, [JackInUi]::S(7))
+    $y = [int](($ctl.ClientSize.Height - $d) / 2)
+    $x = [JackInUi]::S(5)
+    $e.Graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $e.Graphics.FillEllipse((Get-Brush $ctl.ForeColor), $x, $y, $d, $d)
+})
+$chatFrame = New-Object System.Windows.Forms.Panel
+[JackInUi]::B($chatFrame, 496, 116, 586, 334)
+$chatFrame.BackColor = $cCyanBorder
+$chatFrame.Padding = New-Object System.Windows.Forms.Padding([JackInUi]::S(2))
+$form.Controls.Add($chatFrame)
 $chatLog = New-Object System.Windows.Forms.RichTextBox
 $chatLog.ReadOnly = $true
 $chatLog.BorderStyle = 'None'
 $chatLog.ScrollBars = 'Vertical'
-[JackInUi]::B($chatLog, 496, 116, 586, 334)
+$chatLog.Dock = 'Fill'
 $chatLog.BackColor = $cPaper
 $chatLog.ForeColor = RGB 0x10 0x20 0x40
 $chatLog.Font = Vt 18
-$chatLog.SelectionIndent = 8
-$chatLog.SelectionRightIndent = 8
-$form.Controls.Add($chatLog)
+$chatLog.SelectionIndent = 10
+$chatLog.SelectionRightIndent = 10
+$chatFrame.Controls.Add($chatLog)
 $statusHdr = New-Label 'PC STATUS' 256 500 140 26 (Pix 8) $cInk $cYellow
 $statusHdr.TextAlign = 'MiddleCenter'
 $cPlate = RGB 0x04 0x12 0x2c
@@ -570,24 +675,47 @@ foreach ($statName in @('CPU', 'RAM', 'C:', 'DEFENDER')) {
     $box = New-Object System.Windows.Forms.Panel
     [JackInUi]::B($box, $statX, 532, 200, 84)
     $box.BackColor = $cPlate
+    $box.Tag = @{ Pct = -1; Level = -1 }
     $box.Add_Paint({
         param($ctl, $e)
-        $pen = New-Object System.Drawing.Pen -ArgumentList (RGB 0x58 0xc8 0xf8), ([float](2 * $K))
-        $e.Graphics.DrawRectangle($pen, 1, 1, $ctl.Width - 3, $ctl.Height - 3)
+        $g = $e.Graphics
+        $pen = New-Object System.Drawing.Pen -ArgumentList $cCyanBorder, ([float](2 * $K))
+        $g.DrawRectangle($pen, 1, 1, $ctl.Width - 3, $ctl.Height - 3)
         $pen.Dispose()
+        $info = $ctl.Tag
+        if ($info -and $info.Pct -ge 0) {
+            $mx = [JackInUi]::S(12)
+            $mw = $ctl.Width - 2 * $mx
+            $mh = [Math]::Max(4, [JackInUi]::S(7))
+            $my = $ctl.Height - $mh - [JackInUi]::S(8)
+            $g.FillRectangle((Get-Brush (RGB 0x10 0x24 0x48)), $mx, $my, $mw, $mh)
+            $pct = [Math]::Max(0, [Math]::Min(100, [int]$info.Pct))
+            $fw = [int][Math]::Round($mw * $pct / 100.0)
+            if ($fw -gt 0) {
+                $barColor = $(switch ([int]$info.Level) { 0 { $cGreen } 1 { $cYellow } 2 { RGB 0xf8 0x58 0x58 } default { $cIdleInk } })
+                $g.FillRectangle((Get-Brush $barColor), $mx, $my, $fw, $mh)
+            }
+            # Subtle vertical segment ticks for the MMBN pixel-gauge feel.
+            $seg = New-Object System.Drawing.Pen -ArgumentList $cPlate, ([float]([Math]::Max(1, [JackInUi]::S(2))))
+            for ($s = 1; $s -lt 10; $s++) {
+                $sx = $mx + [int]($mw * $s / 10)
+                $g.DrawLine($seg, $sx, $my, $sx, $my + $mh)
+            }
+            $seg.Dispose()
+        }
     })
     $key = New-Object System.Windows.Forms.Label
     $key.Text = $statName
     # Tall enough for the pixel font's ascent, clear of the 2 px border.
-    [JackInUi]::B($key, 12, 6, 180, 26)
+    [JackInUi]::B($key, 12, 6, 180, 24)
     $key.Font = Pix 8
     $key.TextAlign = 'MiddleLeft'
     $key.ForeColor = RGB 0xc8 0xe0 0xff
     $key.BackColor = $cPlate
     $val = New-Object System.Windows.Forms.Label
     $val.Text = '--'
-    [JackInUi]::B($val, 10, 32, 184, 46)
-    $val.Font = Vt 34
+    [JackInUi]::B($val, 10, 28, 184, 38)
+    $val.Font = Vt 32
     $val.ForeColor = $cIdleInk
     $val.BackColor = $cPlate
     $val.TextAlign = 'MiddleLeft'
@@ -602,22 +730,22 @@ $logBox = New-Object System.Windows.Forms.RichTextBox
 $logBox.ReadOnly = $true
 $logBox.BorderStyle = 'None'
 $logBox.ScrollBars = 'Vertical'
-[JackInUi]::B($logBox, 496, 116, 586, 334)
+$logBox.Dock = 'Fill'
 $logBox.BackColor = RGB 0x0b 0x18 0x30
 $logBox.ForeColor = RGB 0xdf 0xe8 0xff
 $logBox.Font = F 'Consolas' 9
 $logBox.Visible = $false
 $logBox.SelectionIndent = 8
 $logBox.SelectionRightIndent = 8
-$form.Controls.Add($logBox)
+$chatFrame.Controls.Add($logBox)
 $btnShowLog = New-Button 'LOG' 992 500 90 26 $cIdle $cIdleInk (Pix 7)
 $btnLog = New-Button 'SAVE LOG' 860 500 126 26 $cIdle $cIdleInk (Pix 7)
 
 # CHIP state
 $btnHome = New-Button '< HOME' 444 84 96 28 (RGB 0x58 0x78 0xa0) (RGB 0xff 0xff 0xff) (Pix 7)
-$viewKey = New-Label 'VIEW:' 900 86 70 24 (Pix 7) $cText $cFrame
+$viewKey = New-Label 'VIEW:' 880 86 86 24 (Pix 7) $cText $cFrame
 $viewKey.TextAlign = 'MiddleRight'
-$viewMode = New-Label 'FULL' 972 86 54 24 (Pix 7) $cInk $cYellow
+$viewMode = New-Label 'FULL' 970 86 54 24 (Pix 7) $cInk $cYellow
 $viewMode.TextAlign = 'MiddleCenter'
 $viewPet = New-Label 'PET' 1028 86 54 24 (Pix 7) $cText $cFrame
 $viewPet.TextAlign = 'MiddleCenter'
@@ -661,6 +789,9 @@ $aliceLine.AutoEllipsis = $true
 $chatBox = New-Object System.Windows.Forms.TextBox
 $chatBox.Font = Vt 20
 $chatBox.BorderStyle = 'FixedSingle'
+$chatBox.BackColor = $cPaper
+$chatBox.ForeColor = RGB 0x10 0x20 0x40
+$chatBox.Add_HandleCreated({ param($ctl, $e) [JackInUi]::SetEditMargins($ctl.Handle, [JackInUi]::S(8), [JackInUi]::S(8)) })
 $form.Controls.Add($chatBox)
 $btnMic = New-Button 'MIC' 0 0 68 30 (RGB 0xc0 0x50 0xf0) (RGB 0xff 0xff 0xff) (Pix 8)
 $btnVoice = New-Button '' 0 0 68 30 $cIdle (RGB 0xff 0xff 0xff) (Pix 8)
@@ -698,7 +829,7 @@ $tips.SetToolTip($btnHome, 'Back to HOME (Esc; Shift+Esc while typing into the P
 $tips.SetToolTip($chatBox, 'Send mail to Alice (Enter)')
 [JackInFrame]::Cue($chatBox.Handle, 'Send mail...')
 
-$HomeCtl = @($hintLabel, $portrait, $aliceName, $aliceStatus, $chatLog, $statusHdr, $logBox, $btnLog, $btnShowLog, $btnVoice) + @($Stats.Values | ForEach-Object { $_.Box })
+$HomeCtl = @($hintLabel, $portrait, $aliceName, $aliceStatus, $chatFrame, $chatLog, $statusHdr, $logBox, $btnLog, $btnShowLog, $btnVoice) + @($Stats.Values | ForEach-Object { $_.Box })
 $ChipCtl = @($btnHome, $viewKey, $viewMode, $viewPet, $mirror, $miniFace, $aliceWho, $aliceLine)
 
 # Input in the mirror without access: say so instead of ignoring it.
@@ -837,11 +968,11 @@ function Update-Ui {
     $mode = Get-Mode
     if ($S.Linked) {
         Fit-Label $statusLabel ("OPERATOR: $($S.Operator)  |  LINK: $($env:COMPUTERNAME)" + $(if ($S.Net) { '  |  NET ON' } else { '' })) 22 14
-        $aliceStatus.Text = [string][char]0x25CF + ' ONLINE'
+        $aliceStatus.Text = 'ONLINE'
         $aliceStatus.ForeColor = $cGreen
     } else {
         Fit-Label $statusLabel 'looking for the PET...' 22 14
-        $aliceStatus.Text = [string][char]0x25CB + ' NO LINK'
+        $aliceStatus.Text = 'NO LINK'
         $aliceStatus.ForeColor = $cHint
     }
     foreach ($m in $ModeButtons.Keys) {
@@ -950,8 +1081,9 @@ function Set-Navi([string]$name, [string]$art) {
         $script:AliceImg = $img
         $oldPortrait = $portrait.Image
         $oldMini = $miniFace.Image
-        $portrait.Image = Crop-Cover $script:AliceImg 230 342 0.5 0.2
+        $portrait.Image = Render-Portrait $script:AliceImg 230 342 12
         $miniFace.Image = Crop-Cover $script:AliceImg 32 32 0.5 0.12
+        Set-FormIcon $script:AliceImg
         if ($oldPortrait) { $oldPortrait.Dispose() }
         if ($oldMini) { $oldMini.Dispose() }
     }
@@ -1024,7 +1156,7 @@ function Build-Chips([object[]]$list) {
             $S.Chips += [pscustomobject]$chip
         }
         $row = New-Object System.Windows.Forms.Panel
-        [JackInUi]::B($row, 6, $y, 202, 46)
+        [JackInUi]::B($row, 10, $y, 194, 46)
         $row.Tag = $id
         $row.Cursor = [System.Windows.Forms.Cursors]::Hand
         $row.Add_Click({ param($sender, $e) Select-ChipClick $sender $e })
@@ -1043,7 +1175,7 @@ function Build-Chips([object[]]$list) {
         }
         $name = New-Object System.Windows.Forms.Label
         $name.Text = $chip.name
-        [JackInUi]::B($name, 46, 8, 124, 30)
+        [JackInUi]::B($name, 44, 8, 118, 30)
         $name.Font = Vt 22
         $name.ForeColor = $cPaper
         $name.BackColor = $cPanel
@@ -1051,7 +1183,7 @@ function Build-Chips([object[]]$list) {
         $name.Add_Click({ param($sender, $e) Select-ChipClick $sender $e })
         $code = New-Object System.Windows.Forms.Label
         $code.Text = $chip.code
-        [JackInUi]::B($code, 172, 11, 24, 24)
+        [JackInUi]::B($code, 164, 11, 24, 24)
         $code.Font = Pix 8
         $code.ForeColor = $(if ($r.home) { RGB 0x20 0x50 0xc0 } else { RGB 0xc0 0x18 0x18 })
         $code.BackColor = $cPaper
@@ -1085,7 +1217,7 @@ function Update-Folder {
         try { $infoArt.Image = Scale-Art $rawArt 90 114 } finally { if ($rawArt) { $rawArt.Dispose() } }
         $infoText.Text = "$($c.name.ToUpper())`nCODE $($c.code)`n$($c.desc)"
     } else {
-        $infoArt.Image = Crop-Cover $AliceImg 90 114 0.5 0.15
+        $infoArt.Image = Render-Portrait $AliceImg 90 114 6
         $infoText.Text = $(if ($S.Linked) { "HOME`nCODE H`n$($S.Navi) and`nPC status" } else { 'waiting for the PET...' })
     }
     if ($oldInfoImg) { $oldInfoImg.Dispose() }
@@ -1208,16 +1340,30 @@ $script:FramePending = $false
 $mirror.Add_Paint({
     param($sender, $e)
     $g = $e.Graphics
-    $g.Clear($cScreen)
     $cw = $sender.ClientSize.Width
     $ch = $sender.ClientSize.Height
+    Paint-PetGrid $g $cw $ch
     if ($script:FrameBmp) {
         $sc = [Math]::Max(1, [Math]::Floor([Math]::Min($cw / $script:FrameW, $ch / $script:FrameH)))
         $dw = $script:FrameW * $sc
         $dh = $script:FrameH * $sc
+        $ox = [int](($cw - $dw) / 2)
+        $oy = [int](($ch - $dh) / 2)
+        $pad = [JackInUi]::S(6)
+        $g.FillRectangle((Get-Brush $cEdge), $ox - $pad, $oy - $pad, $dw + 2 * $pad, $dh + 2 * $pad)
+        $bez = New-Object System.Drawing.Pen -ArgumentList $cCyanBorder, ([float](2 * $K))
+        $g.DrawRectangle($bez, $ox - $pad, $oy - $pad, $dw + 2 * $pad - 1, $dh + 2 * $pad - 1)
+        $bez.Dispose()
         $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::NearestNeighbor
         $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
-        $g.DrawImage($script:FrameBmp, [int](($cw - $dw) / 2), [int](($ch - $dh) / 2), $dw, $dh)
+        $g.DrawImage($script:FrameBmp, $ox, $oy, $dw, $dh)
+        $hint = $(if (Input-Allowed) { 'Click / Arrows / Enter  |  Right-click = Esc  |  Wheel = scroll' } else { 'READ MODE  |  Pick ASK or FULL above to drive this chip' })
+        $hf = Vt 16
+        $hs = $g.MeasureString($hint, $hf)
+        $hy = $oy + $dh + $pad + [JackInUi]::S(6)
+        if ($hy + $hs.Height -lt $ch - [JackInUi]::S(4)) {
+            $g.DrawString($hint, $hf, (Get-Brush $cHint), [float](($cw - $hs.Width) / 2), [float]$hy)
+        }
     } else {
         $font = Vt 26
         $msg = $(if ($S.Linked) { 'waiting for the PET screen...' } else { 'NO SIGNAL' })
@@ -1379,22 +1525,25 @@ function Invoke-Scan {
 }
 
 # PC STATUS boxes on HOME: green is fine, yellow worth a look, red needs a fix.
-function Set-Stat([string]$key, [string]$text, [int]$level) {
+function Set-Stat([string]$key, [string]$text, [int]$level, [int]$pct = -1) {
     $v = $Stats[$key].Value
     $v.Text = $text
     $v.ForeColor = $(switch ($level) { 0 { $cGreen } 1 { $cYellow } 2 { RGB 0xf8 0x58 0x58 } default { $cIdleInk } })
+    $Stats[$key].Box.Tag = @{ Pct = $pct; Level = $level }
+    $Stats[$key].Box.Invalidate()
 }
 
 function Update-Stats($scan) {
     if ($null -eq $scan) {
-        foreach ($statName in @($Stats.Keys)) { Set-Stat $statName '--' -1 }
+        foreach ($statName in @($Stats.Keys)) { Set-Stat $statName '--' -1 -1 }
         return
     }
-    if ($scan.Contains('cpu')) { Set-Stat 'CPU' "$($scan.cpu)%" $(if ($scan.cpu -ge 90) { 2 } elseif ($scan.cpu -ge 60) { 1 } else { 0 }) }
-    if ($scan.Contains('ram')) { Set-Stat 'RAM' "$($scan.ram)%" $(if ($scan.ram -ge 90) { 2 } elseif ($scan.ram -ge 60) { 1 } else { 0 }) }
-    if ($scan.Contains('disk_free')) { Set-Stat 'C:' "$($scan.disk_free)% free" $(if ($scan.disk_free -lt 10) { 2 } elseif ($scan.disk_free -lt 20) { 1 } else { 0 }) }
+    if ($scan.Contains('cpu')) { Set-Stat 'CPU' "$($scan.cpu)%" $(if ($scan.cpu -ge 90) { 2 } elseif ($scan.cpu -ge 60) { 1 } else { 0 }) ([int]$scan.cpu) }
+    if ($scan.Contains('ram')) { Set-Stat 'RAM' "$($scan.ram)%" $(if ($scan.ram -ge 90) { 2 } elseif ($scan.ram -ge 60) { 1 } else { 0 }) ([int]$scan.ram) }
+    if ($scan.Contains('disk_free')) { Set-Stat 'C:' "$($scan.disk_free)% free" $(if ($scan.disk_free -lt 10) { 2 } elseif ($scan.disk_free -lt 20) { 1 } else { 0 }) (100 - [int]$scan.disk_free) }
     $d = [string]$scan.defender
-    Set-Stat 'DEFENDER' $d.ToUpper() $(if ($d -eq 'on') { 0 } elseif ($d -eq 'off') { 2 } else { 1 })
+    $dl = $(if ($d -eq 'on') { 0 } elseif ($d -eq 'off') { 2 } else { 1 })
+    Set-Stat 'DEFENDER' $d.ToUpper() $dl $(if ($d -eq 'on') { 100 } elseif ($d -eq 'off') { 100 } else { 50 })
 }
 
 # --- commands from the PET -------------------------------------------------------

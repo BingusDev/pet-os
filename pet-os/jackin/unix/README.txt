@@ -3,23 +3,25 @@ JACK IN for macOS and Linux
 
 Plug the PET's USB-C cable into this computer. The PET shows up as a USB
 network adapter and a read-only drive named PET-OS. Nothing is installed.
-The client uses only what the system already has: bash, sed, awk, ps, df,
-open (macOS) or xdg-open (Linux), plus python3 when present for Share PC
-Internet and the RomM 127.0.0.1 secure-context proxy.
+When Python 3 with Tk (`tkinter`) is available on a desktop session, the
+launcher opens the full MMBN PET desktop window (`jackin-gui.py`) with your
+Navi's portrait, chip folder, live PC STATUS meters, and PET screen mirroring.
+Pass `--cli` (or run `jackin-client.sh` directly) for the colorized terminal
+client, which needs only bash, sed, awk, ps, df, and open/xdg-open.
 
 Start it
 --------
 macOS: open the PET-OS drive and double-click JackIn.command. The first time,
-       right-click it and choose Open. Terminal opens and connects. If macOS
-       refuses to run it, open Terminal and type
-       bash /Volumes/PET-OS/JackIn.command (drag the file into the window
-       to fill in the path), then press Return.
+       right-click it and choose Open. If macOS refuses to run it, open
+       Terminal and type `bash /Volumes/PET-OS/JackIn.command` (drag the file
+       into the window to fill in the path), then press Return.
 
 Linux: bash /media/$USER/PET-OS/JackIn.sh
        (or wherever your desktop mounted the drive).
+       Add `--cli` for the terminal-only client.
 
-Keys (type the letter, then Return)
------------------------------------
+Terminal keys (`jackin-client.sh`, type the letter, then Return)
+----------------------------------------------------------------
   c   say something to your Navi (it answers in this window)
   v   voice push-to-talk (needs arecord on Linux or sox/rec on macOS)
   s   scan again (read-only: CPU, memory, disk, login items, top processes)
@@ -41,20 +43,18 @@ the PET's. [T] twice again forgets it.
 
 Safe defaults
 -------------
-This client always starts in Read mode with Share PC Internet off. It never
-runs a PET command unless you press `a` for Ask mode and explicitly confirm
-each command with `y`, and it never shares this computer's Internet unless
-you press `n`. In Share PC Internet mode, loopback, link-local, and the PET's
-own address are refused.
+Both the GUI and terminal clients always start in Read mode with Share PC
+Internet off. They never run a PET command unless you switch to Ask mode and
+explicitly confirm each command, and never share this computer's Internet
+unless you turn NET on. In Share PC Internet mode, loopback, link-local, and
+the PET's own address are refused.
 
 Remaining gaps vs the Windows app
 ---------------------------------
-- GUI window, PET screen mirror, and remote keyboard/mouse control of PET
-  chips: Windows only.
 - Request Admin (UAC elevation): Windows only.
 - Video: no pause, seek or volume from the PET's arrows; the file opens in
   your default player and the PET goes back to its list.
-- Scan: Defender status is Windows-only and shows as "?".
+- Scan: Defender status is Windows-only and shows as "?" / "N/A".
 
 Troubleshooting
 ---------------

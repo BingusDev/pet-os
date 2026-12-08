@@ -38,7 +38,44 @@ case "$(uname -s)" in
     *) echo "JACK IN: this client is for macOS and Linux only." >&2; exit 1 ;;
 esac
 
-log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+# Rich PET-themed ANSI styling on interactive terminals; plain text when piped or NO_COLOR is set.
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    C_RST=$'\033[0m'
+    C_DIM=$'\033[38;5;67m'
+    C_CYAN=$'\033[1;38;5;81m'
+    C_GOLD=$'\033[1;38;5;221m'
+    C_PINK=$'\033[1;38;5;212m'
+    C_GREEN=$'\033[1;38;5;84m'
+    C_RED=$'\033[1;38;5;203m'
+    C_BG_HEAD=$'\033[48;5;18;38;5;221;1m'
+    IS_TTY=1
+else
+    C_RST="" C_DIM="" C_CYAN="" C_GOLD="" C_PINK="" C_GREEN="" C_RED="" C_BG_HEAD=""
+    IS_TTY=0
+fi
+
+log() { printf '%s[%s]%s %s\n' "$C_DIM" "$(date +%H:%M:%S)" "$C_RST" "$*"; }
+
+print_banner() {
+    [ "$IS_TTY" -eq 1 ] || return 0
+    printf '%s╔══════════════════════════════════════════════════════════════╗%s\n' "$C_CYAN" "$C_RST"
+    printf '%s║%s  %s JACK IN! %s  %sPET-os Link%s  ·  %s%s:%s%s  ·  %sRead mode%s       %s║%s\n' \
+        "$C_CYAN" "$C_RST" "$C_BG_HEAD" "$C_RST" "$C_CYAN" "$C_RST" "$C_GREEN" "$PET_HOST" "$PET_PORT" "$C_RST" "$C_GOLD" "$C_RST" "$C_CYAN" "$C_RST"
+    printf '%s╚══════════════════════════════════════════════════════════════╝%s\n' "$C_CYAN" "$C_RST"
+}
+
+meter_bar() {
+    local pct=${1:-0} level=${2:-0} col=$C_GREEN filled empty bar="" i
+    [ "$level" -eq 1 ] && col=$C_GOLD
+    [ "$level" -eq 2 ] && col=$C_RED
+    case "$pct" in ''|*[!0-9]*) pct=0 ;; esac
+    [ "$pct" -gt 100 ] && pct=100
+    filled=$(( (pct + 5) / 10 ))
+    empty=$(( 10 - filled ))
+    i=0; while [ "$i" -lt "$filled" ]; do bar="${bar}#"; i=$((i + 1)); done
+    i=0; while [ "$i" -lt "$empty" ]; do bar="${bar}-"; i=$((i + 1)); done
+    printf '%s[%s]%s' "$col" "$bar" "$C_RST"
+}
 
 # JSON string literal for $1. Strips ASCII control characters (except \t -> space, \n -> \\n).
 jstr() {
@@ -392,6 +429,19 @@ do_scan() {
     startup=$(scan_startup 3>&-); rc=$?; if [ "$rc" -ne 0 ] || [ -z "$startup" ]; then startup=""; rc=1; fi; scan_log "login items" "$rc"
     top=$(scan_top 3>&-); rc=$?; if [ "$rc" -ne 0 ] || [ -z "$top" ]; then top=""; rc=1; fi; scan_log "processes by memory" "$rc"
     send "{\"t\":\"scan\",\"cpu\":${cpu:-null},\"ram\":${ram:-null},\"disk\":\"/\",\"disk_free\":${free:-null},\"startup\":${startup:-null},\"defender\":\"?\",\"top\":[${top}]}"
+    if [ "$IS_TTY" -eq 1 ]; then
+        local c_lvl=0 r_lvl=0 d_lvl=0 used=0
+        [ -n "$cpu" ] && [ "$cpu" -ge 90 ] && c_lvl=2 || { [ -n "$cpu" ] && [ "$cpu" -ge 60 ] && c_lvl=1; }
+        [ -n "$ram" ] && [ "$ram" -ge 90 ] && r_lvl=2 || { [ -n "$ram" ] && [ "$ram" -ge 60 ] && r_lvl=1; }
+        if [ -n "$free" ]; then
+            used=$((100 - free))
+            [ "$free" -lt 10 ] && d_lvl=2 || { [ "$free" -lt 20 ] && d_lvl=1; }
+        fi
+        printf '  %sCPU%s %s %s%%   %sRAM%s %s %s%%   %sDISK%s %s %s%% free\n' \
+            "$C_CYAN" "$C_RST" "$(meter_bar "${cpu:-0}" "$c_lvl")" "${cpu:-?}" \
+            "$C_CYAN" "$C_RST" "$(meter_bar "${ram:-0}" "$r_lvl")" "${ram:-?}" \
+            "$C_CYAN" "$C_RST" "$(meter_bar "$used" "$d_lvl")" "${free:-?}"
+    fi
     log "scan done (read-only). Defender is Windows-only, so it shows as ?."
 }
 
@@ -604,7 +654,7 @@ handle_alice() {
     cmd=$(json_str cmd "$line")
     ok=$(json_raw ok "$line")
     [ -n "$heard" ] && log "you (voice): $heard"
-    if [ "$ok" = true ]; then log "$navi: $text"; else log "$navi couldn't answer: $text"; fi
+    if [ "$ok" = true ]; then log "${C_PINK}${navi}${C_RST}: $text"; else log "${C_RED}${navi} couldn't answer${C_RST}: $text"; fi
     if [ -n "$cmd" ]; then
         if [ "$(get_mode)" = "ask" ]; then
             log "$navi suggests: $cmd (will ask [y/N] if the PET runs it)"
@@ -860,9 +910,22 @@ shutdown_now() {
     exit "$EXIT_CODE"
 }
 
+print_prompt() {
+    if [ "$IS_TTY" -eq 1 ]; then
+        local m n mcol=$C_GOLD ncol=$C_DIM ntxt="NET OFF"
+        m=$(get_mode)
+        n=$(get_net)
+        [ "$m" = "ask" ] && mcol=$C_CYAN
+        [ "$n" = "1" ] && { ncol=$C_GREEN; ntxt="NET ON"; }
+        printf '%s[%s%s%s|%s%s%s]%s %s%s%s > ' "$C_DIM" "$mcol" "$(printf '%s' "$m" | tr 'a-z' 'A-Z')" "$C_DIM" "$ncol" "$ntxt" "$C_DIM" "$C_RST" "$C_PINK" "$(get_navi)" "$C_RST"
+    else
+        printf '> '
+    fi
+}
+
 keyboard_loop() {
     local key text
-    while printf '> '; IFS= read -r key; do
+    while print_prompt; IFS= read -r key; do
         case "$key" in
             y|Y)
                 if [ -r "$PENDING_ID_FILE" ]; then
@@ -943,6 +1006,7 @@ main() {
     send "$(hello_line)"
     reader_loop &
     READER_PID=$!
+    print_banner
     log "connected to the PET at $PET_HOST. Type h for keys."
     do_scan
     keyboard_loop

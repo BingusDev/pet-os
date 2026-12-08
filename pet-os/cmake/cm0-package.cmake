@@ -82,6 +82,7 @@ install(PROGRAMS
     "${CMAKE_CURRENT_SOURCE_DIR}/jackin/unix/JackIn.command"
     "${CMAKE_CURRENT_SOURCE_DIR}/jackin/unix/JackIn.sh"
     "${CMAKE_CURRENT_SOURCE_DIR}/jackin/unix/jackin-client.sh"
+    "${CMAKE_CURRENT_SOURCE_DIR}/jackin/unix/jackin-gui.py"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/pet-os/jackin/unix"
 )
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/jackin/unix/README.txt"

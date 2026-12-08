@@ -294,6 +294,7 @@ public class JackInWebView : Panel {
     public bool Ready { get; private set; }
     public bool Failed { get; private set; }
     public string LastError { get; private set; }
+    public static string RuntimeDllPath { get { return s_dllPath; } }
 
     public JackInWebView() {
         this.BackColor = Color.Black;
@@ -382,7 +383,7 @@ public class JackInWebView : Panel {
 
     static bool EnsureLoaded(out string err) {
         err = "";
-        if (s_createEnv != null) return true;
+        if (s_module != IntPtr.Zero && s_createEnv != null) return true;
         List<string> dlls = FindRuntimeDlls();
         if (dlls.Count == 0) {
             err = "Microsoft Edge WebView2 Runtime not found";
@@ -436,7 +437,7 @@ public class JackInWebView : Panel {
         }
     }
 
-    public void UpdateBounds() {
+    public void SyncBounds() {
         if (_controller == null || _closed) return;
         try {
             JackInWvRect r = new JackInWvRect();
@@ -455,7 +456,7 @@ public class JackInWebView : Panel {
 
     protected override void OnResize(EventArgs e) {
         base.OnResize(e);
-        UpdateBounds();
+        SyncBounds();
     }
 
     void OnEnvironmentReady(int hr, IJackInWebView2Environment env) {
@@ -497,7 +498,7 @@ public class JackInWebView : Panel {
         }
         _controller = ctrl;
         try {
-            UpdateBounds();
+            SyncBounds();
             _controller.put_IsVisible(1);
             IJackInWebView2 wv;
             int whr = _controller.get_CoreWebView2(out wv);

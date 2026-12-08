@@ -82,6 +82,28 @@ def default_opener() -> str:
     return "open" if os_id() == "macos" else "xdg-open"
 
 
+def find_app_browser() -> Optional[str]:
+    """Return a Chromium-family browser binary that supports --app=<url> windows."""
+    if os.environ.get("JACKIN_OPENER"):
+        return None
+    if os_id() == "macos":
+        candidates = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ]
+        for path in candidates:
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+        return None
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
 def trust_path() -> Path:
     override = os.environ.get("JACKIN_TRUST_FILE")
     if override:
@@ -496,6 +518,9 @@ def run_gui(pet_host: str, pet_port: int, tunnel_port: int) -> int:
 
             self.mic_proc: Optional[subprocess.Popen[Any]] = None
             self.mic_wav: Optional[Path] = None
+            self.game_proc: Optional[subprocess.Popen[Any]] = None
+            self.game_profile_dir: Optional[str] = None
+            self.game_item: str = ""
 
             self.font_pix = ("Courier", 10, "bold")
             self.font_title = ("Courier", 14, "bold")
@@ -723,6 +748,14 @@ def run_gui(pet_host: str, pet_port: int, tunnel_port: int) -> int:
 
             # --- CHIP view (PET screen mirror + compact chat bar) ---
             self.chip_frame = tk.Frame(self.center, bg=C_FRAME)
+
+            self.game_bar = tk.Frame(self.chip_frame, bg=C_EDGE, padx=8, pady=4)
+            self.game_bar_lbl = tk.Label(self.game_bar, text="NOW PLAYING", font=("Courier", 11, "bold"),
+                                         fg=C_GREEN, bg=C_EDGE, anchor="w")
+            self.game_bar_lbl.pack(side="left", fill="x", expand=True)
+            tk.Button(self.game_bar, text="STOP GAME", font=self.font_pix, bg=C_OUT, fg="#ffffff",
+                      relief="flat", bd=0, padx=10, pady=3, cursor="hand2",
+                      command=self._stop_game).pack(side="right")
 
             self.mirror_canvas = tk.Canvas(self.chip_frame, bg=C_GRID_BG, highlightthickness=2, highlightbackground=C_EDGE)
             self.mirror_canvas.pack(fill="both", expand=True)
@@ -954,6 +987,28 @@ def run_gui(pet_host: str, pet_port: int, tunnel_port: int) -> int:
                 except OSError as exc:
                     messagebox.showerror("Save Log", str(exc))
 
+        def _stop_game(self) -> None:
+            proc, prof = self.game_proc, self.game_profile_dir
+            self.game_proc = None
+            self.game_profile_dir = None
+            self.game_item = ""
+            try:
+                self.game_bar.pack_forget()
+            except Exception:
+                pass
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            if prof:
+                shutil.rmtree(prof, ignore_errors=True)
+
         def _select_chip(self, cid: str) -> None:
             if cid == "home":
                 self._go_home()
@@ -961,6 +1016,8 @@ def run_gui(pet_host: str, pet_port: int, tunnel_port: int) -> int:
             if not self.linked:
                 return
             if cid != self.chip_id or self.view != "chip":
+                if cid != self.chip_id:
+                    self._stop_game()
                 self._restart_mirror()
                 self.chip_id = cid
                 self._send_pet({"t": "open", "chip": cid})
@@ -974,6 +1031,7 @@ def run_gui(pet_host: str, pet_port: int, tunnel_port: int) -> int:
             self.mirror_canvas.focus_set()
 
         def _go_home(self) -> None:
+            self._stop_game()
             if self.chip_id and self.linked:
                 self._send_pet({"t": "home"})
             self.chip_id = ""
@@ -1365,6 +1423,32 @@ def run_gui(pet_host: str, pet_port: int, tunnel_port: int) -> int:
                         lp = self.game_proxy.start(parsed.hostname, parsed.port or 80)
                         path_q = parsed.path + (f"?{parsed.query}" if parsed.query else "")
                         open_target = f"http://127.0.0.1:{lp}{path_q}"
+                    app_browser = find_app_browser()
+                    if app_browser:
+                        self._stop_game()
+                        prof = tempfile.mkdtemp(prefix="jackin-retro-")
+                        try:
+                            self.game_proc = subprocess.Popen(
+                                [
+                                    app_browser,
+                                    f"--app={open_target}",
+                                    f"--user-data-dir={prof}",
+                                    "--no-first-run",
+                                    "--no-default-browser-check",
+                                    "--window-size=960,640",
+                                ],
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+                            self.game_profile_dir = prof
+                            self.game_item = item
+                            self.game_bar_lbl.configure(text=f"NOW PLAYING: {title}")
+                            self.game_bar.pack(fill="x", pady=(0, 6), before=self.mirror_canvas)
+                            self._add_log(f"playing {title} in game window ({open_target})")
+                            return
+                        except OSError:
+                            shutil.rmtree(prof, ignore_errors=True)
                     self._add_log(f"opening {title} in browser ({open_target})")
                 else:
                     self._add_log(f"opening {title} in default player")
@@ -1372,6 +1456,10 @@ def run_gui(pet_host: str, pet_port: int, tunnel_port: int) -> int:
                 opener = default_opener()
                 if shutil.which(opener):
                     subprocess.Popen([opener, open_target], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif t == "stop_play":
+                stop_item = str(msg.get("item") or "")
+                if self.game_proc is not None and (not stop_item or stop_item == self.game_item):
+                    self._stop_game()
             elif t == "jackout":
                 why = str(msg.get("why") or "jack out")
                 self._add_log(f"PET says jack out: {why}")
@@ -1380,6 +1468,8 @@ def run_gui(pet_host: str, pet_port: int, tunnel_port: int) -> int:
         def _poll_events(self) -> None:
             if self.closing:
                 return
+            if self.game_proc is not None and self.game_proc.poll() is not None:
+                self._stop_game()
             for _ in range(64):
                 try:
                     kind, payload = self.events.get_nowait()
@@ -1410,6 +1500,7 @@ def run_gui(pet_host: str, pet_port: int, tunnel_port: int) -> int:
                     self.linked = False
                     self.mirror_sent = False
                     self.chip_id = ""
+                    self._stop_game()
                     self._add_log(str(payload))
                     if self.view != "home":
                         self.view = "home"
@@ -1457,6 +1548,7 @@ def run_gui(pet_host: str, pet_port: int, tunnel_port: int) -> int:
                 return
             self.closing = True
             self.net_stop.set()
+            self._stop_game()
             self.game_proxy.stop()
             if self.mic_proc:
                 try:

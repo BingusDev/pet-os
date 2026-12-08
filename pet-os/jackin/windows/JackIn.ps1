@@ -3,8 +3,9 @@
 # PET-os Jack In for Windows. Runs from the PET's USB drive with the
 # PowerShell 5.1 that ships with Windows 10/11; nothing is installed. The only
 # files it writes are small diagnostics in %TEMP% (JackIn-ready.txt,
-# JackIn-launch.txt, JackIn-error.txt, JackIn-timing.log, capped at 256 KB); the
-# session log is only saved if you click Save Log.
+# JackIn-launch.txt, JackIn-error.txt, JackIn-timing.log, capped at 256 KB) and
+# a WebView2 profile folder (%TEMP%\JackIn-WebView2) when playing Retro games;
+# the session log is only saved if you click Save Log.
 #
 #  - Starts READ-ONLY: a scan (CPU, RAM, disk, startup items, Defender, top RAM users).
 #  - Access: READ (look only), ASK (PET commands run as you after you OK each one),
@@ -25,10 +26,12 @@
 #    mode (READ: read-only commands only, run in a locked-down session; ASK: Yes/No for each; FULL: Yes/No only for destructive
 #    ones) and its output goes back to it automatically; after 25 commands (8 in Read/Ask)
 #    for one message you are asked whether it keeps going.
-#  - Jellyfin video and Retro games picked on the PET's chip play HERE: video in a
-#    NOW PLAYING player in the chip area (Windows Media Player; Esc or STOP
-#    comes back to the chip and tells Jellyfin where you stopped), games in your
-#    browser (RomM's web player, on http://127.0.0.1 so the browser treats it as secure). Both come
+#  - Jellyfin video and Retro games picked on the PET's chip play HERE in the
+#    NOW PLAYING area: video in Windows Media Player (Esc or STOP comes back to
+#    the chip and tells Jellyfin where you stopped), and Retro games in an
+#    embedded Edge WebView2 (RomM's web player on http://127.0.0.1 so Chromium
+#    treats it as a secure context; BROWSER pops out to an external tab, and if
+#    WebView2 is missing it falls back to your default browser). Both come
 #    through the PET's relay on 10.55.0.1, so no server passwords reach this PC. (Only if the PET
 #    is set to [jellyfin] pc_direct=on does it also offer a direct Jellyfin link with a key for that play.)
 #  - Every command is shown in the live log. JACK OUT ends everything at once.
@@ -185,6 +188,380 @@ public class JackInWmp : System.Windows.Forms.AxHost {
 }
 '@
 
+# Edge WebView2 host for embedded Retro games (no WebView2Loader.dll needed):
+# locates Windows' installed EmbeddedBrowserWebView.dll and binds the minimal
+# CoreWebView2 COM interfaces directly. Falls back cleanly if unavailable.
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+[StructLayout(LayoutKind.Sequential)]
+public struct JackInWvRect {
+    public int Left;
+    public int Top;
+    public int Right;
+    public int Bottom;
+}
+
+[ComImport, Guid("B96D755E-0319-4E92-A296-23436F46A1FC"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IJackInWebView2Environment {
+    [PreserveSig]
+    int CreateCoreWebView2Controller(
+        IntPtr parentWindow,
+        [MarshalAs(UnmanagedType.Interface)] IJackInWebView2ControllerHandler handler);
+}
+
+[ComImport, Guid("4D00C0D1-9434-4EB6-8078-8697A560334F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IJackInWebView2Controller {
+    [PreserveSig] int get_IsVisible(out int isVisible);
+    [PreserveSig] int put_IsVisible(int isVisible);
+    [PreserveSig] int get_Bounds(out JackInWvRect bounds);
+    [PreserveSig] int put_Bounds([In] JackInWvRect bounds);
+    [PreserveSig] int get_ZoomFactor(out double zoomFactor);
+    [PreserveSig] int put_ZoomFactor(double zoomFactor);
+    [PreserveSig] int add_ZoomFactorChanged(IntPtr eventHandler, out long token);
+    [PreserveSig] int remove_ZoomFactorChanged(long token);
+    [PreserveSig] int SetBoundsAndZoomFactor([In] JackInWvRect bounds, double zoomFactor);
+    [PreserveSig] int MoveFocus(int reason);
+    [PreserveSig] int add_MoveFocusRequested(IntPtr eventHandler, out long token);
+    [PreserveSig] int remove_MoveFocusRequested(long token);
+    [PreserveSig] int add_GotFocus(IntPtr eventHandler, out long token);
+    [PreserveSig] int remove_GotFocus(long token);
+    [PreserveSig] int add_LostFocus(IntPtr eventHandler, out long token);
+    [PreserveSig] int remove_LostFocus(long token);
+    [PreserveSig] int add_AcceleratorKeyPressed(IntPtr eventHandler, out long token);
+    [PreserveSig] int remove_AcceleratorKeyPressed(long token);
+    [PreserveSig] int get_ParentWindow(out IntPtr parentWindow);
+    [PreserveSig] int put_ParentWindow(IntPtr parentWindow);
+    [PreserveSig] int NotifyParentWindowPositionChanged();
+    [PreserveSig] int Close();
+    [PreserveSig] int get_CoreWebView2([MarshalAs(UnmanagedType.Interface)] out IJackInWebView2 coreWebView2);
+}
+
+[ComImport, Guid("76ECEACB-0462-4D94-AC83-423A6793775E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IJackInWebView2 {
+    [PreserveSig] int get_Settings(out IntPtr settings);
+    [PreserveSig] int get_Source(out IntPtr uri);
+    [PreserveSig] int Navigate([In, MarshalAs(UnmanagedType.LPWStr)] string uri);
+}
+
+[ComImport, Guid("4E8A3389-C9D8-4BD2-B6B5-124FEE6CC14D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IJackInWebView2EnvHandler {
+    [PreserveSig]
+    int Invoke(int errorCode, [MarshalAs(UnmanagedType.Interface)] IJackInWebView2Environment createdEnvironment);
+}
+
+[ComImport, Guid("6C4819F3-C9B7-4260-8127-C9F5BDE7F68C"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IJackInWebView2ControllerHandler {
+    [PreserveSig]
+    int Invoke(int errorCode, [MarshalAs(UnmanagedType.Interface)] IJackInWebView2Controller createdController);
+}
+
+public class JackInWebView : Panel {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr LoadLibraryExW(string lpFileName, IntPtr hReservedNull, uint dwFlags);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+    static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate int CreateEnvFn(
+        [MarshalAs(UnmanagedType.I1)] bool checkRunningInstance,
+        int runtimeType,
+        [MarshalAs(UnmanagedType.LPWStr)] string userDataFolder,
+        IntPtr environmentOptions,
+        [MarshalAs(UnmanagedType.Interface)] IJackInWebView2EnvHandler handler);
+
+    static IntPtr s_module = IntPtr.Zero;
+    static CreateEnvFn s_createEnv = null;
+    static string s_dllPath = null;
+
+    IJackInWebView2Environment _env;
+    IJackInWebView2Controller _controller;
+    IJackInWebView2 _webview;
+    EnvHandler _envHandler;
+    CtrlHandler _ctrlHandler;
+    Label _loading;
+    string _pendingUrl;
+    bool _closed;
+
+    public bool Ready { get; private set; }
+    public bool Failed { get; private set; }
+    public string LastError { get; private set; }
+
+    public JackInWebView() {
+        this.BackColor = Color.Black;
+        this.TabStop = true;
+        _loading = new Label();
+        _loading.Text = "LOADING GAME...";
+        _loading.ForeColor = Color.FromArgb(0x58, 0xf8, 0x98);
+        _loading.BackColor = Color.Black;
+        _loading.Dock = DockStyle.Fill;
+        _loading.TextAlign = ContentAlignment.MiddleCenter;
+        _loading.Font = new Font("Consolas", 14f, FontStyle.Bold);
+        this.Controls.Add(_loading);
+    }
+
+    static string[] CandidateArchs() {
+        if (IntPtr.Size == 4) return new string[] { "x86" };
+        string pa = Environment.GetEnvironmentVariable("PROCESSOR_ARCHITECTURE") ?? "";
+        if (string.Equals(pa, "ARM64", StringComparison.OrdinalIgnoreCase)) {
+            return new string[] { "arm64", "x64" };
+        }
+        return new string[] { "x64" };
+    }
+
+    static void AddIfExists(List<string> dst, string baseDir, string[] archs) {
+        if (string.IsNullOrEmpty(baseDir)) return;
+        foreach (string arch in archs) {
+            string p = Path.Combine(Path.Combine(Path.Combine(baseDir, "EBWebView"), arch), "EmbeddedBrowserWebView.dll");
+            if (File.Exists(p) && !dst.Contains(p)) dst.Add(p);
+        }
+    }
+
+    static void AddFromReg(List<string> dst, RegistryKey root, string subKey, string[] archs) {
+        try {
+            using (RegistryKey k = root.OpenSubKey(subKey)) {
+                if (k == null) return;
+                string eb = k.GetValue("EBWebView") as string;
+                AddIfExists(dst, eb, archs);
+            }
+        } catch { }
+    }
+
+    static void AddFromAppRoot(List<string> dst, string appRoot, string[] archs) {
+        try {
+            if (string.IsNullOrEmpty(appRoot) || !Directory.Exists(appRoot)) return;
+            List<KeyValuePair<Version, string>> vers = new List<KeyValuePair<Version, string>>();
+            foreach (string dir in Directory.GetDirectories(appRoot)) {
+                Version v;
+                if (Version.TryParse(Path.GetFileName(dir), out v)) {
+                    vers.Add(new KeyValuePair<Version, string>(v, dir));
+                }
+            }
+            vers.Sort(delegate(KeyValuePair<Version, string> a, KeyValuePair<Version, string> b) {
+                return b.Key.CompareTo(a.Key);
+            });
+            foreach (KeyValuePair<Version, string> kv in vers) {
+                AddIfExists(dst, kv.Value, archs);
+            }
+        } catch { }
+    }
+
+    public static List<string> FindRuntimeDlls() {
+        List<string> found = new List<string>();
+        string[] archs = CandidateArchs();
+        string[] guids = new string[] {
+            "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}", // Evergreen WebView2 Runtime
+            "{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}", // Microsoft Edge Stable
+            "{2CD8A007-E189-409D-A2C8-9AF4EF3C72AA}", // Microsoft Edge Beta
+            "{0D50BFEC-CD6A-4F9A-964C-C7416E3ACB10}", // Microsoft Edge Dev
+            "{65C35B14-6C1D-4122-AC46-7148CC9D6497}"  // Microsoft Edge Canary
+        };
+        foreach (string g in guids) {
+            AddFromReg(found, Registry.LocalMachine, @"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\ClientState\" + g, archs);
+            AddFromReg(found, Registry.LocalMachine, @"SOFTWARE\Microsoft\EdgeUpdate\ClientState\" + g, archs);
+            AddFromReg(found, Registry.CurrentUser, @"SOFTWARE\Microsoft\EdgeUpdate\ClientState\" + g, archs);
+        }
+        string pf86 = Environment.GetEnvironmentVariable("ProgramFiles(x86)");
+        string pf = Environment.GetEnvironmentVariable("ProgramFiles");
+        string local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        if (!string.IsNullOrEmpty(pf86)) AddFromAppRoot(found, Path.Combine(pf86, @"Microsoft\EdgeWebView\Application"), archs);
+        if (!string.IsNullOrEmpty(pf)) AddFromAppRoot(found, Path.Combine(pf, @"Microsoft\EdgeWebView\Application"), archs);
+        if (!string.IsNullOrEmpty(local)) AddFromAppRoot(found, Path.Combine(local, @"Microsoft\EdgeWebView\Application"), archs);
+        if (!string.IsNullOrEmpty(pf86)) AddFromAppRoot(found, Path.Combine(pf86, @"Microsoft\Edge\Application"), archs);
+        if (!string.IsNullOrEmpty(pf)) AddFromAppRoot(found, Path.Combine(pf, @"Microsoft\Edge\Application"), archs);
+        return found;
+    }
+
+    static bool EnsureLoaded(out string err) {
+        err = "";
+        if (s_createEnv != null) return true;
+        List<string> dlls = FindRuntimeDlls();
+        if (dlls.Count == 0) {
+            err = "Microsoft Edge WebView2 Runtime not found";
+            return false;
+        }
+        foreach (string path in dlls) {
+            IntPtr mod = LoadLibraryExW(path, IntPtr.Zero, 0x00000008); // LOAD_WITH_ALTERED_SEARCH_PATH
+            if (mod == IntPtr.Zero) continue;
+            IntPtr sym = GetProcAddress(mod, "CreateWebViewEnvironmentWithOptionsInternal");
+            if (sym == IntPtr.Zero) continue;
+            s_module = mod;
+            s_dllPath = path;
+            s_createEnv = (CreateEnvFn)Marshal.GetDelegateForFunctionPointer(sym, typeof(CreateEnvFn));
+            return true;
+        }
+        err = "could not load EmbeddedBrowserWebView.dll";
+        return false;
+    }
+
+    public bool Open(string url, string userDataFolder) {
+        _pendingUrl = url;
+        Ready = false;
+        Failed = false;
+        LastError = "";
+        if (Thread.CurrentThread.GetApartmentState() != ApartmentState.STA) {
+            Failed = true;
+            LastError = "PowerShell is not running in STA mode";
+            return false;
+        }
+        string err;
+        if (!EnsureLoaded(out err)) {
+            Failed = true;
+            LastError = err;
+            return false;
+        }
+        try {
+            if (!string.IsNullOrEmpty(userDataFolder)) Directory.CreateDirectory(userDataFolder);
+            if (!this.IsHandleCreated) this.CreateHandle();
+            _envHandler = new EnvHandler(this);
+            int hr = s_createEnv(true, 0, userDataFolder, IntPtr.Zero, _envHandler);
+            if (hr != 0) {
+                Failed = true;
+                LastError = "WebView2 create failed (0x" + hr.ToString("X8") + ")";
+                return false;
+            }
+            return true;
+        } catch (Exception ex) {
+            Failed = true;
+            LastError = ex.Message;
+            return false;
+        }
+    }
+
+    public void UpdateBounds() {
+        if (_controller == null || _closed) return;
+        try {
+            JackInWvRect r = new JackInWvRect();
+            r.Left = 0;
+            r.Top = 0;
+            r.Right = this.ClientSize.Width;
+            r.Bottom = this.ClientSize.Height;
+            _controller.put_Bounds(r);
+        } catch { }
+    }
+
+    public void SyncPosition() {
+        if (_controller == null || _closed) return;
+        try { _controller.NotifyParentWindowPositionChanged(); } catch { }
+    }
+
+    protected override void OnResize(EventArgs e) {
+        base.OnResize(e);
+        UpdateBounds();
+    }
+
+    void OnEnvironmentReady(int hr, IJackInWebView2Environment env) {
+        if (_closed) {
+            if (env != null) { try { Marshal.ReleaseComObject(env); } catch { } }
+            return;
+        }
+        if (hr != 0 || env == null) {
+            Failed = true;
+            LastError = "WebView2 environment failed (0x" + hr.ToString("X8") + ")";
+            return;
+        }
+        _env = env;
+        _ctrlHandler = new CtrlHandler(this);
+        try {
+            int chr = _env.CreateCoreWebView2Controller(this.Handle, _ctrlHandler);
+            if (chr != 0) {
+                Failed = true;
+                LastError = "WebView2 controller request failed (0x" + chr.ToString("X8") + ")";
+            }
+        } catch (Exception ex) {
+            Failed = true;
+            LastError = ex.Message;
+        }
+    }
+
+    void OnControllerReady(int hr, IJackInWebView2Controller ctrl) {
+        if (_closed) {
+            if (ctrl != null) {
+                try { ctrl.Close(); } catch { }
+                try { Marshal.ReleaseComObject(ctrl); } catch { }
+            }
+            return;
+        }
+        if (hr != 0 || ctrl == null) {
+            Failed = true;
+            LastError = "WebView2 controller failed (0x" + hr.ToString("X8") + ")";
+            return;
+        }
+        _controller = ctrl;
+        try {
+            UpdateBounds();
+            _controller.put_IsVisible(1);
+            IJackInWebView2 wv;
+            int whr = _controller.get_CoreWebView2(out wv);
+            if (whr != 0 || wv == null) {
+                Failed = true;
+                LastError = "WebView2 core unavailable (0x" + whr.ToString("X8") + ")";
+                return;
+            }
+            _webview = wv;
+            if (_loading != null) _loading.Visible = false;
+            if (!string.IsNullOrEmpty(_pendingUrl)) _webview.Navigate(_pendingUrl);
+            _controller.MoveFocus(0);
+            Ready = true;
+        } catch (Exception ex) {
+            Failed = true;
+            LastError = ex.Message;
+        }
+    }
+
+    protected override void Dispose(bool disposing) {
+        _closed = true;
+        if (_controller != null) {
+            try { _controller.Close(); } catch { }
+            try { Marshal.ReleaseComObject(_controller); } catch { }
+            _controller = null;
+        }
+        if (_webview != null) {
+            try { Marshal.ReleaseComObject(_webview); } catch { }
+            _webview = null;
+        }
+        if (_env != null) {
+            try { Marshal.ReleaseComObject(_env); } catch { }
+            _env = null;
+        }
+        if (disposing && _loading != null) {
+            try { if (_loading.Font != null) _loading.Font.Dispose(); } catch { }
+        }
+        _envHandler = null;
+        _ctrlHandler = null;
+        base.Dispose(disposing);
+    }
+
+    [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+    public class EnvHandler : IJackInWebView2EnvHandler {
+        readonly JackInWebView _owner;
+        public EnvHandler(JackInWebView owner) { _owner = owner; }
+        public int Invoke(int errorCode, IJackInWebView2Environment createdEnvironment) {
+            _owner.OnEnvironmentReady(errorCode, createdEnvironment);
+            return 0;
+        }
+    }
+
+    [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+    public class CtrlHandler : IJackInWebView2ControllerHandler {
+        readonly JackInWebView _owner;
+        public CtrlHandler(JackInWebView owner) { _owner = owner; }
+        public int Invoke(int errorCode, IJackInWebView2Controller createdController) {
+            _owner.OnControllerReady(errorCode, createdController);
+            return 0;
+        }
+    }
+}
+'@
+
 # Esc while a video plays: the player control eats keys before the form sees
 # them, so a message filter catches Esc first (the UI timer acts on Pressed).
 Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @'
@@ -313,11 +690,14 @@ $S = [ordered]@{
     PetTerminal = $false  # ... and open Terminal
     PetTrusted = $false   # the PET knows this PC's trust token ([T] twice there)
 }
-# Video from the PET (Jellyfin chip) playing in this window.
+# Video (Jellyfin) or game (Retro) from the PET playing in this window.
 $Play = [ordered]@{
     On       = $false
+    Kind     = ''      # 'video' or 'game'
     Item     = ''
     Title    = ''
+    Url      = ''
+    Direct   = ''
     Base     = 0.0     # show time of the stream's 0 (a transcode started mid-show)
     StartAt  = 0.0     # where to seek once it opens (a file stream)
     Seekable = $true
@@ -325,6 +705,7 @@ $Play = [ordered]@{
     Opened   = [datetime]::MinValue
     Reported = [datetime]::MinValue
     Ax       = $null
+    Web      = $null
 }
 $EscFilter = New-Object JackInEsc
 [System.Windows.Forms.Application]::AddMessageFilter($EscFilter)
@@ -759,7 +1140,7 @@ $mirror = New-Object System.Windows.Forms.Panel
 $mirror.BackColor = $cScreen
 $mirror.TabStop = $true
 $form.Controls.Add($mirror)
-# NOW PLAYING: the PET's video, in the chip area instead of the mirror.
+# NOW PLAYING: the PET's video or Retro game, in the chip area instead of the mirror.
 $playPanel = New-Object System.Windows.Forms.Panel
 [JackInUi]::B($playPanel, 256, 116, 826, 466)
 $playPanel.BackColor = [System.Drawing.Color]::Black
@@ -769,6 +1150,11 @@ $nowLabel = New-Label 'NOW PLAYING' 0 0 716 28 (Vt 20) $cText $cEdge
 $nowLabel.TextAlign = 'MiddleLeft'
 $nowLabel.AutoEllipsis = $true
 $playPanel.Controls.Add($nowLabel)
+# Optional pop-out for Retro games: opens the game in the external browser instead.
+$btnPopout = New-Button 'BROWSER' 604 0 110 28 $cNet (RGB 0xff 0xff 0xff) (Pix 7)
+$form.Controls.Remove($btnPopout)
+$btnPopout.Visible = $false
+$playPanel.Controls.Add($btnPopout)
 # The big one: always in the player's own bar, right of the title.
 $btnStopVideo = New-Button ([string][char]0x25A0 + ' STOP') 716 0 110 28 (RGB 0xd0 0x40 0x40) (RGB 0xff 0xff 0xff) (Pix 7)
 $form.Controls.Remove($btnStopVideo)
@@ -822,7 +1208,8 @@ $btnVoice.Add_Paint({
     $pen.Dispose()
 })
 $tips = New-Object System.Windows.Forms.ToolTip
-$tips.SetToolTip($btnStopVideo, 'Stop the video (Esc)')
+$tips.SetToolTip($btnPopout, 'Pop out game into your external browser')
+$tips.SetToolTip($btnStopVideo, 'Stop playback')
 $tips.SetToolTip($btnVoice, 'Alice is muted (click to hear answers)')
 $tips.SetToolTip($btnMic, 'Hold to talk (or hold F9)')
 $tips.SetToolTip($btnHome, 'Back to HOME (Esc; Shift+Esc while typing into the PET screen)')
@@ -997,12 +1384,24 @@ function Update-Ui {
     $btnMic.Enabled = $S.Linked -or $Mic.On
     $tabLabel.Text = $(if ($S.View -eq 'chip' -and $S.ChipId) { (Chip-Name $S.ChipId).ToUpper() + '.CHP' } else { 'HOME' })
     $playing = [bool]($Play.On -and $S.View -eq 'chip')
+    $isGame = [bool]($playing -and $Play.Kind -eq 'game')
+    $isVideo = [bool]($playing -and $Play.Kind -ne 'game')
     $playPanel.Visible = $playing
     $mirror.Visible = ($S.View -eq 'chip') -and -not $playing
-    foreach ($b in @($btnBack10, $btnFwd10, $btnStop)) { $b.Visible = $playing }
-    if ($playing) { $playPanel.BringToFront(); foreach ($b in @($btnBack10, $btnFwd10, $btnStop)) { $b.BringToFront() } }
+    $btnBack10.Visible = $isVideo
+    $btnFwd10.Visible = $isVideo
+    $btnStop.Visible = $playing
+    $btnPopout.Visible = $isGame
+    [JackInUi]::B($nowLabel, 0, 0, $(if ($isGame) { 604 } else { 716 }), 28)
+    $tips.SetToolTip($btnStopVideo, $(if ($isGame) { 'Stop the game and return to Retro (Shift+Esc)' } else { 'Stop the video (Esc)' }))
+    if ($playing) {
+        $playPanel.BringToFront()
+        if ($isVideo) { $btnBack10.BringToFront(); $btnFwd10.BringToFront() }
+        $btnStop.BringToFront()
+    }
     if ($playing -or $S.View -ne 'chip' -or (Input-Allowed)) { $readHint.Visible = $false }
-    $EscFilter.Armed = [bool]$Play.On
+    # Only hijack plain Esc for video; games need Esc for their own pause/emulator menus.
+    $EscFilter.Armed = [bool]($Play.On -and $Play.Kind -ne 'game')
     $mirror.Invalidate()
 }
 
@@ -2322,8 +2721,9 @@ function Start-Play($msg) {
     $petHosts = @($Pet)
     try { if ($S.Client -and $S.Client.Client.RemoteEndPoint) { $petHosts += $S.Client.Client.RemoteEndPoint.Address.ToString() } } catch { }
     if ($kind -eq 'game') {
-        # RomM's web player in the default browser, logged in through the PET's
-        # relay, opened on 127.0.0.1 so the browser treats it as secure (see JackInLoopback).
+        # RomM's web player embedded inside NOW PLAYING via Edge WebView2, logged in
+        # through the PET's relay on 127.0.0.1 so Chromium treats it as a secure
+        # context (SharedArrayBuffer / Gamepad API). Falls back to default browser.
         $u = $null
         if (-not [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$u) -or $u.Scheme -ne 'http' -or $petHosts -notcontains $u.Host) {
             Add-Log "game link isn't an http link on the PET ($url); not opening it"
@@ -2340,9 +2740,42 @@ function Start-Play($msg) {
             Add-Log "game link: $($_.Exception.Message)"
             return
         }
-        Start-Process $open | Out-Null
-        Add-Log "opened $title in your browser (RomM web player via the PET, $open)"
         $direct = [string](Get-Field $msg 'direct')
+        if ($Play.On) { Stop-Play 'stopped' ($Play.Kind -ne 'game') }
+        $wv = $null
+        $wvErr = ''
+        try {
+            $wv = New-Object JackInWebView
+            [JackInUi]::B($wv, 0, 28, 826, 438)
+            $playPanel.Visible = $true
+            $playPanel.BringToFront()
+            $playPanel.Controls.Add($wv)
+            $wvData = Join-Path ([IO.Path]::GetTempPath()) $(if ($S.Admin) { 'JackIn-WebView2-admin' } else { 'JackIn-WebView2' })
+            if ($wv.Open($open, $wvData)) {
+                $Play.Kind = 'game'
+                $Play.Item = [string](Get-Field $msg 'item')
+                $Play.Title = $title
+                $Play.Url = $open
+                $Play.Direct = $direct
+                $Play.Started = $false
+                $Play.Opened = Get-Date
+                $Play.Reported = Get-Date
+                $Play.Web = $wv
+                $Play.On = $true
+                $nowLabel.Text = '  NOW PLAYING: ' + $title
+                Add-Log "playing $title here (RomM web player via the PET, $open)"
+                if ($direct) { Add-Log "if it doesn't load, RomM itself: $direct" }
+                if ($S.View -ne 'chip') { Set-View 'chip' } else { Update-Ui }
+                return
+            }
+            $wvErr = [string]$wv.LastError
+        } catch {
+            $wvErr = $_.Exception.Message
+        }
+        if ($wv) { try { $playPanel.Controls.Remove($wv); $wv.Dispose() } catch { } }
+        Update-Ui
+        Start-Process $open | Out-Null
+        Add-Log "embedded browser unavailable ($wvErr); opened $title in your browser ($open)"
         if ($direct) { Add-Log "if it doesn't load, RomM itself: $direct" }
         return
     }
@@ -2351,10 +2784,14 @@ function Start-Play($msg) {
         Add-Log "video link isn't an http link on the PET ($url); not opening it"
         return
     }
+    if ($Play.On -and $Play.Kind -eq 'game') { Stop-Play 'stopped' $false }
     $item = [string](Get-Field $msg 'item')
-    $same = $Play.On -and $Play.Item -eq $item
+    $same = $Play.On -and $Play.Kind -eq 'video' -and $Play.Item -eq $item
+    $Play.Kind = 'video'
     $Play.Item = $item
     $Play.Title = $title
+    $Play.Url = $url
+    $Play.Direct = ''
     $Play.Base = [double](Get-Field $msg 'base')
     $Play.StartAt = [double](Get-Field $msg 'start')
     $seek = Get-Field $msg 'seekable'
@@ -2373,6 +2810,7 @@ function Start-Play($msg) {
         # the player had just started reading).
         Send-Progress 'handoff'
         $Play.On = $false
+        $Play.Kind = ''
         return
     }
     # Through the PET's relay, unless the PET is set to [jellyfin] pc_direct=on and
@@ -2396,28 +2834,39 @@ function Start-Play($msg) {
     if ($S.View -ne 'chip') { Set-View 'chip' } else { Update-Ui }
 }
 
-# Ends the video; tells the PET where it stopped unless the PET asked for the stop.
+# Ends the video or game; tells Jellyfin where a video stopped unless the PET asked for the stop.
 function Stop-Play([string]$state = 'stopped', [bool]$tell = $true, [string]$err = '') {
     if (-not $Play.On) { return }
+    $wasGame = ($Play.Kind -eq 'game')
     # Off first: Send-Progress can re-enter (a dropped link runs Stop-Play again).
     $Play.On = $false
-    if ($tell) { Send-Progress $state $err }
+    if ($tell -and -not $wasGame) { Send-Progress $state $err }
     $EscFilter.Armed = $false
     $EscFilter.Pressed = $false
-    try { $Play.Ax.Player.controls.stop(); $Play.Ax.Player.URL = '' } catch { }
+    if ($Play.Web) {
+        $wv = $Play.Web
+        $Play.Web = $null
+        try { $playPanel.Controls.Remove($wv); $wv.Dispose() } catch { }
+    }
+    try { if ($Play.Ax) { $Play.Ax.Player.controls.stop(); $Play.Ax.Player.URL = '' } } catch { }
     # Let WMP go (tens of MB); the next video makes a fresh one in the visible panel.
     if ($Play.Ax) {
         $ax = $Play.Ax
         $Play.Ax = $null
         try { $playPanel.Controls.Remove($ax); $ax.Dispose() } catch { }
     }
-    Add-Log $(switch ($state) { 'ended' { "$($Play.Title) finished" } 'error' { "couldn't play $($Play.Title): $err" } default { "stopped $($Play.Title)" } })
+    $title = $Play.Title
+    $Play.Kind = ''
+    $Play.Item = ''
+    $Play.Url = ''
+    $Play.Direct = ''
+    Add-Log $(switch ($state) { 'ended' { "$title finished" } 'error' { "couldn't play ${title}: $err" } default { "stopped $title" } })
     Update-Ui
     $mirror.Focus() | Out-Null
 }
 
 function Seek-Play([double]$by) {
-    if (-not $Play.On) { return }
+    if (-not $Play.On -or $Play.Kind -eq 'game') { return }
     if ($Play.Seekable) {
         try {
             $c = $Play.Ax.Player.controls
@@ -2441,9 +2890,24 @@ function On-PlayerCommand($msg) {
     }
 }
 
-# Called by the UI timer: seek once open, notice the end or an error, report every 10 s.
+# Called by the UI timer: monitor embedded game init, or seek/report video progress.
 function Step-Play {
-    if (-not $Play.On -or -not $Play.Ax) { return }
+    if (-not $Play.On) { return }
+    if ($Play.Kind -eq 'game') {
+        $wv = $Play.Web
+        if ($null -eq $wv) { return }
+        if ($wv.Ready) { $Play.Started = $true; return }
+        if ($wv.Failed -or (-not $Play.Started -and ((Get-Date) - $Play.Opened).TotalSeconds -gt 12)) {
+            $fallbackUrl = $Play.Url
+            $fallbackTitle = $Play.Title
+            $why = $(if ($wv.LastError) { $wv.LastError } else { 'WebView2 timed out' })
+            Stop-Play 'stopped' $false
+            Add-Log "embedded browser failed ($why); opening $fallbackTitle in your browser"
+            if ($fallbackUrl) { Start-Process $fallbackUrl | Out-Null }
+        }
+        return
+    }
+    if (-not $Play.Ax) { return }
     $p = $Play.Ax.Player
     try { $ps = [int]$p.playState } catch { Stop-Play 'error' $true 'the player stopped answering'; return }
     if ($ps -eq 3 -and -not $Play.Started) {
@@ -2463,6 +2927,14 @@ function Step-Play {
     if ($Play.Started -and ((Get-Date) - $Play.Reported).TotalSeconds -ge 10) { Send-Progress 'playing' }
 }
 
+$btnPopout.Add_Click({
+    if (-not $Play.On -or $Play.Kind -ne 'game' -or -not $Play.Url) { return }
+    $popUrl = $Play.Url
+    $popTitle = $Play.Title
+    Stop-Play 'stopped' $false
+    Start-Process $popUrl | Out-Null
+    Add-Log "opened $popTitle in your browser ($popUrl)"
+})
 $btnStop.Add_Click({ Stop-Play })
 $btnStopVideo.Add_Click({ Stop-Play })
 $btnBack10.Add_Click({ Seek-Play -10 })
@@ -2623,7 +3095,10 @@ function On-Line([string]$line) {
         'chips' { Build-Chips @(Get-Field $msg 'list') }
         'frame' { Apply-Frame $msg }
         'play' { Start-Play $msg }
-        'stop_play' { if ([string](Get-Field $msg 'item') -eq $Play.Item) { Stop-Play 'stopped' $false } }
+        'stop_play' {
+            $stopItem = [string](Get-Field $msg 'item')
+            if ($Play.On -and (-not $stopItem -or $stopItem -eq $Play.Item)) { Stop-Play 'stopped' $false }
+        }
         'player' { On-PlayerCommand $msg }
         'alice' {
             $heard = [string](Get-Field $msg 'heard')
@@ -2829,6 +3304,7 @@ $form.Add_KeyDown({
     param($ctl, $e)
     if ($e.KeyCode -eq 'F9') { $e.Handled = $true; if (-not $Mic.On) { Start-Mic }; return }
     if ($e.KeyCode -eq 'Escape' -and $Play.On) {
+        if ($Play.Kind -eq 'game' -and -not $e.Shift) { return }
         $e.Handled = $true
         $e.SuppressKeyPress = $true
         Stop-Play
@@ -2842,6 +3318,7 @@ $form.Add_KeyDown({
     }
 })
 $form.Add_KeyUp({ param($sender, $e) if ($e.KeyCode -eq 'F9') { $e.Handled = $true; Stop-Mic } })
+$form.Add_Move({ if ($Play.Web) { $Play.Web.SyncPosition() } })
 $btnVoice.Add_Click({
     $S.Speak = -not $S.Speak
     if (-not $S.Speak -and $script:Voice) { $script:Voice.SpeakAsyncCancelAll() }

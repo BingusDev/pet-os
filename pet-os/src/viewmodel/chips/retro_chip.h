@@ -208,6 +208,7 @@ private:
     uint32_t play_ms_{0};
     int playing_id_{0};
     Game playing_game_{};
+    std::string pc_playing_item_;
 
     // Save sync for the game on the details screen.
     int saves_rom_{0};

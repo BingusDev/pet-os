@@ -2,7 +2,8 @@ PET-os Jack In
 ================
 
 Double-click JackIn.cmd. Nothing is installed. The only files it leaves are
-small diagnostics in %TEMP% (JackIn-*.txt and JackIn-timing.log).
+small diagnostics in %TEMP% (JackIn-*.txt, JackIn-timing.log, and a
+JackIn-WebView2 cache folder when playing Retro games).
 
 - Access modes in the top bar:
   * READ (default): runs a read-only scan (CPU, memory, disk, startup apps,
@@ -16,9 +17,12 @@ small diagnostics in %TEMP% (JackIn-*.txt and JackIn-timing.log).
 - NET (in the top bar) lets the PET borrow this PC's internet while it is on
   (click STOP to turn it off).
 - Chips (Jellyfin, Retro, LAN Tech, Terminal) and chat with your Navi work from
-  this window as soon as it is linked. [K] on the PET takes that away for the
-  session. If the PET is set to ask first (ask_on_pet=on in its settings), the
-  window tells you when it is waiting for [K].
+  this window as soon as it is linked. Jellyfin videos and Retro games play
+  right inside the window (Retro uses Windows' built-in Edge WebView2, with a
+  BROWSER button to pop out to a tab or fall back if WebView2 is absent).
+  [K] on the PET takes chip control away for the session. If the PET is set to
+  ask first (ask_on_pet=on in its settings), the window tells you when it is
+  waiting for [K].
 - [T] twice on the PET while linked trusts this PC (for your Windows account
   only): its clock may then set the PET's. [T] twice again forgets it.
 - When you jack out, the PET saves a short text report of the visit (the scan,

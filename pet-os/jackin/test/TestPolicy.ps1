@@ -123,3 +123,29 @@ $n += $lockedOut.Count + $stillRuns.Count + 1
 
 if ($fail) { Write-Host "$fail of $n policy checks failed"; exit 1 }
 Write-Host "policy ok: $n checks"
+
+# Also compile every embedded C# helper (JackInUi, JackInFrame, JackInWmp,
+# JackInWebView, JackInEsc, JackInLoopback) on Windows PowerShell 5.1 so C# 5.0
+# syntax or assembly errors fail CI before reaching a Windows PC.
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$compiled = 0
+foreach ($cmd in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $false)) {
+    if ($cmd.GetCommandName() -ne 'Add-Type') { continue }
+    $txt = $cmd.Extent.Text
+    if ($txt -notmatch '-TypeDefinition') { continue }
+    try {
+        . ([scriptblock]::Create($txt))
+        $compiled++
+    } catch {
+        Write-Host "FAIL Add-Type compile at line $($cmd.Extent.StartLineNumber): $($_.Exception.Message)"
+        exit 1
+    }
+}
+if ($compiled -lt 5) {
+    Write-Host "FAIL expected >= 5 Add-Type -TypeDefinition blocks, compiled $compiled"
+    exit 1
+}
+$dlls = [JackInWebView]::FindRuntimeDlls()
+Write-Host "types ok: $compiled C# helpers compiled (WebView2 candidates: $($dlls.Count))"
+

@@ -954,10 +954,12 @@ void RetroChip::play_on_pc(const Game& game) {
         touch();
         return;
     }
-    pc_link::send("{\"t\":\"play\",\"kind\":\"game\",\"title\":\"" + platform::net::json_escape(game.name) +
-                  "\",\"url\":\"" + platform::net::json_escape(url) + "\",\"direct\":\"" +
-                  platform::net::json_escape(base_ + path) + "\"}");
-    status_ = "playing in the browser on " + pc_link::host();
+    const std::string item = "rom-" + std::to_string(game.id);
+    pc_link::send("{\"t\":\"play\",\"kind\":\"game\",\"item\":\"" + item + "\",\"title\":\"" +
+                  platform::net::json_escape(game.name) + "\",\"url\":\"" + platform::net::json_escape(url) +
+                  "\",\"direct\":\"" + platform::net::json_escape(base_ + path) + "\"}");
+    pc_playing_item_ = item;
+    status_ = "playing on " + pc_link::host();
     touch();
 }
 
@@ -974,6 +976,10 @@ void RetroChip::upload_save_if_changed() {
 }
 
 void RetroChip::stop_game() {
+    if (!pc_playing_item_.empty()) {
+        pc_link::send("{\"t\":\"stop_play\",\"item\":\"" + platform::net::json_escape(pc_playing_item_) + "\"}");
+        pc_playing_item_.clear();
+    }
     if (player_ > 0) {
         platform::proc::stop(player_, SIGTERM, 2000);  // RetroArch writes SRAM on SIGTERM
         player_ = -1;

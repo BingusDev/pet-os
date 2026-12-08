@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT
 #
 # PET-os Jack In for Windows. Runs from the PET's USB drive with the
 # PowerShell 5.1 that ships with Windows 10/11; nothing is installed. The only
@@ -42,7 +42,9 @@ param(
     [switch]$StartFull,
     [ValidateSet('', 'Read', 'Ask', 'Full')][string]$StartMode = '',
     # Where the PET's trust token is kept (tests point this somewhere else).
-    [string]$TrustFile = ''
+    [string]$TrustFile = '',
+    # Explicit ready-file path passed by JackIn.cmd so elevated launches signal the caller's TEMP.
+    [string]$ReadyFile = ''
 )
 
 Set-StrictMode -Version 2
@@ -231,7 +233,19 @@ public class JackInLoopback {
             up.NoDelay = true;
             NetworkStream a = c.GetStream();
             NetworkStream b = up.GetStream();
-            Task.WaitAny(a.CopyToAsync(b), b.CopyToAsync(a));
+            Task t1 = a.CopyToAsync(b);
+            Task t2 = b.CopyToAsync(a);
+            int first = Task.WaitAny(t1, t2);
+            Task done = first == 0 ? t1 : t2;
+            Task other = first == 0 ? t2 : t1;
+            TcpClient dst = first == 0 ? up : c;
+            if (done.IsFaulted || done.IsCanceled) {
+                try { c.Close(); } catch { }
+                try { up.Close(); } catch { }
+            } else {
+                try { dst.Client.Shutdown(SocketShutdown.Send); } catch { }
+                try { other.Wait(); } catch { }
+            }
         } catch { } finally {
             try { c.Close(); } catch { }
             try { up.Close(); } catch { }
@@ -251,7 +265,7 @@ $S = [ordered]@{
     Client     = $null    # TcpClient to the PET
     Stream     = $null
     Writer     = $null
-    Buffer     = ''
+    Buffer     = (New-Object System.Text.StringBuilder)
     Decoder    = $null    # UTF-8 decoder kept across reads, so a character split between reads survives
     Connecting = $null    # Task from ConnectAsync
     Full       = [bool]$StartFull -or $StartMode -eq 'Ask' -or $StartMode -eq 'Full'
@@ -318,11 +332,45 @@ try {
 } catch { }
 
 # Sizes are points at 96 DPI; made in pixels so they scale with the layout (K), not twice.
+# Cached in hashtables (disposed on exit) so repeated calls never leak GDI+ handles.
+$script:FontCache = @{}
+$script:BrushCache = @{}
 function Px([float]$size) { return [float]($size * 96.0 / 72.0 * $K) }
-function F([string]$name, [float]$size, $style = [System.Drawing.FontStyle]::Regular) { return New-Object System.Drawing.Font($name, (Px $size), $style, [System.Drawing.GraphicsUnit]::Pixel) }
-function Pix([float]$size) { if ($PixFam) { return New-Object System.Drawing.Font($PixFam, (Px $size), [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel) }; return F $PixName $size }
-function Vt([float]$size) { if ($VtFam) { return New-Object System.Drawing.Font($VtFam, (Px $size), [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel) }; return F $VtName $size }
+function F([string]$name, [float]$size, $style = [System.Drawing.FontStyle]::Regular) {
+    $key = "F|$name|$size|$style"
+    if (-not $script:FontCache.ContainsKey($key)) {
+        $script:FontCache[$key] = New-Object System.Drawing.Font($name, (Px $size), $style, [System.Drawing.GraphicsUnit]::Pixel)
+    }
+    return $script:FontCache[$key]
+}
+function Pix([float]$size) {
+    if ($PixFam) {
+        $key = "Pix|$size"
+        if (-not $script:FontCache.ContainsKey($key)) {
+            $script:FontCache[$key] = New-Object System.Drawing.Font($PixFam, (Px $size), [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
+        }
+        return $script:FontCache[$key]
+    }
+    return F $PixName $size
+}
+function Vt([float]$size) {
+    if ($VtFam) {
+        $key = "Vt|$size"
+        if (-not $script:FontCache.ContainsKey($key)) {
+            $script:FontCache[$key] = New-Object System.Drawing.Font($VtFam, (Px $size), [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
+        }
+        return $script:FontCache[$key]
+    }
+    return F $VtName $size
+}
 function RGB($r, $g, $b) { return [System.Drawing.Color]::FromArgb($r, $g, $b) }
+function Get-Brush([System.Drawing.Color]$color) {
+    $key = $color.ToArgb()
+    if (-not $script:BrushCache.ContainsKey($key)) {
+        $script:BrushCache[$key] = New-Object System.Drawing.SolidBrush -ArgumentList $color
+    }
+    return $script:BrushCache[$key]
+}
 
 # Palette from mockups/jackin-operator.html.
 $cNavy = RGB 0x0a 0x1f 0x3c
@@ -840,7 +888,6 @@ function Fit-Label($label, [string]$text, [float]$max, [float]$min) {
         for ($sz = $max; $sz -ge $min; $sz -= 1) {
             $f = Vt $sz
             if ($sz -le $min -or $g.MeasureString($text, $f).Width -le $room) { $label.Font = $f; break }
-            $f.Dispose()
         }
     } finally { $g.Dispose() }
 }
@@ -901,9 +948,12 @@ function Set-Navi([string]$name, [string]$art) {
     if ($img) {
         if ($script:AliceImg) { $script:AliceImg.Dispose() }
         $script:AliceImg = $img
-        foreach ($p in @($portrait, $miniFace)) { if ($p.Image) { $p.Image.Dispose() } }
+        $oldPortrait = $portrait.Image
+        $oldMini = $miniFace.Image
         $portrait.Image = Crop-Cover $script:AliceImg 230 342 0.5 0.2
         $miniFace.Image = Crop-Cover $script:AliceImg 32 32 0.5 0.12
+        if ($oldPortrait) { $oldPortrait.Dispose() }
+        if ($oldMini) { $oldMini.Dispose() }
     }
     $up = $S.Navi.ToUpper()
     $form.Text = "Jack In - $($S.Navi).exe"
@@ -948,7 +998,10 @@ function Chip-Name([string]$id) {
 
 # HOME is always the first row (Alice's face, code H); the PET's chips follow.
 function Build-Chips([object[]]$list) {
-    foreach ($r in $script:ChipRows) { $r.Row.Dispose() }
+    foreach ($r in $script:ChipRows) {
+        if ($r.Art -and $r.Art.Image) { $old = $r.Art.Image; $r.Art.Image = $null; $old.Dispose() }
+        $r.Row.Dispose()
+    }
     $script:ChipRows = @()
     $S.Chips = @()
     $y = 6
@@ -1025,14 +1078,17 @@ function Update-Folder {
         $r.Name.ForeColor = $(if ($on) { $cSelInk } else { $cPaper })
     }
     $sel = $script:ChipRows | Where-Object { $_.Id -eq $cur -and $_.Id -ne 'home' } | Select-Object -First 1
+    $oldInfoImg = $infoArt.Image
     if ($sel) {
         $c = $sel.Chip
-        $infoArt.Image = Scale-Art (Decode-Art $c.art) 90 114
+        $rawArt = Decode-Art $c.art
+        try { $infoArt.Image = Scale-Art $rawArt 90 114 } finally { if ($rawArt) { $rawArt.Dispose() } }
         $infoText.Text = "$($c.name.ToUpper())`nCODE $($c.code)`n$($c.desc)"
     } else {
         $infoArt.Image = Crop-Cover $AliceImg 90 114 0.5 0.15
         $infoText.Text = $(if ($S.Linked) { "HOME`nCODE H`n$($S.Navi) and`nPC status" } else { 'waiting for the PET...' })
     }
+    if ($oldInfoImg) { $oldInfoImg.Dispose() }
     Update-Ui
 }
 
@@ -1166,8 +1222,7 @@ $mirror.Add_Paint({
         $font = Vt 26
         $msg = $(if ($S.Linked) { 'waiting for the PET screen...' } else { 'NO SIGNAL' })
         $size = $g.MeasureString($msg, $font)
-        $g.DrawString($msg, $font, (New-Object System.Drawing.SolidBrush $cGreen), [float](($cw - $size.Width) / 2), [float](($ch - $size.Height) / 2))
-        $font.Dispose()
+        $g.DrawString($msg, $font, (Get-Brush $cGreen), [float](($cw - $size.Width) / 2), [float](($ch - $size.Height) / 2))
     }
     $pen = New-Object System.Drawing.Pen -ArgumentList $cEdge, 2
     $g.DrawRectangle($pen, 1, 1, $cw - 3, $ch - 3)
@@ -1364,14 +1419,21 @@ function Get-CmdCalls($ast) {
         $params = @($rest | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] } |
             ForEach-Object { $_.ParameterName.ToLower() })
         $raw = $(if ($name) { $name.ToLower() } else { '' })
-        $calls += [pscustomobject]@{ Name = ($raw -replace '\.exe$', ''); Raw = $raw; Args = $argv; Params = $params; Elems = $rest }
+        $base = ($raw -replace '^.*[\\/]', '') -replace '\.exe$', ''
+        $calls += [pscustomobject]@{ Name = ($raw -replace '\.exe$', ''); Base = $base; Raw = $raw; Args = $argv; Params = $params; Elems = $rest }
     }
     return $calls
 }
 
 function Get-CmdMethods($ast) {
     return @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true) |
-        ForEach-Object { $_.Member.Extent.Text.Trim([char]39, [char]34).ToLower() })
+        ForEach-Object {
+            if ($_.Member -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                $_.Member.Value.ToLower()
+            } else {
+                '?'
+            }
+        })
 }
 
 # "[type]::Method(...)" calls as "type::method", lower case, without "system.".
@@ -1379,7 +1441,8 @@ function Get-CmdStaticCalls($ast) {
     return @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Static }, $true) |
         ForEach-Object {
             $type = $(if ($_.Expression -is [System.Management.Automation.Language.TypeExpressionAst]) { $_.Expression.TypeName.FullName.ToLower() -replace '^system\.', '' } else { '?' })
-            $type + '::' + $_.Member.Extent.Text.Trim([char]39, [char]34).ToLower()
+            $member = $(if ($_.Member -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $_.Member.Value.ToLower() } else { '?' })
+            $type + '::' + $member
         })
 }
 
@@ -1457,28 +1520,85 @@ function Test-ReadOnly([string]$cmd) {
     }
     foreach ($c in (Get-CmdCalls $ast)) {
         $n = $c.Name
-        $a = ' ' + ($c.Args -join ' ') + ' '
         if (-not $n) { return $false }   # & $something: can't tell what it runs
+        # Reject path-qualified executables and module-prefixed commands in READ mode.
+        if ($c.Raw -match '[\\/]') { return $false }
         # ForEach-Object's member form runs a method: gps notepad | % Kill, % -MemberName:Kill
         if (@('foreach-object', '%', 'foreach') -contains $n) {
             foreach ($x in (Get-ForEachMembers $c)) { if ($ReadMethods -notcontains $x) { return $false } }
         }
-        if ($ReadRefused -contains $n) { return $false }
+        if ($ReadRefused -contains $c.Base) { return $false }
         # Parameters that write a file, install, repair or ask for a password, in full or shortened
         # (-Repair, -Rep, -OutFile, -LogPath, -Install, -AcceptAll, -Credential...).
         foreach ($p in $c.Params) { if ($p -match '^(rep|inst|downl|accepta|autor|outf|outp|logp|cred)') { return $false } }
-        if ($n -eq 'ipconfig' -and $a -match ' /(release|renew|flushdns|registerdns|setclassid)') { return $false }
-        if ($n -eq 'route' -and $a -notmatch '^\s*print\s') { return $false }
-        if ($n -eq 'arp' -and $a -match ' -(d|s) ') { return $false }
-        if ($n -eq 'nbtstat' -and $a -match ' -rr? ') { return $false }
-        if ($n -eq 'w32tm' -and $a -match ' /(resync|config|register|unregister)') { return $false }
-        if ($n -eq 'powercfg' -and ($a -notmatch ' /(l|list|q|query|a|availablesleepstates|getactivescheme|requests)( |$)' -or $a -match ' /output')) { return $false }
-        if ($n -eq 'manage-bde' -and $a -notmatch ' -status ') { return $false }
-        if ($n -eq 'dsregcmd' -and $a -notmatch '^\s*/status\s*$') { return $false }
-        if ($n -eq 'gpresult' -and $a -match ' /(h|x|f)( |$)') { return $false }
         if ($c.Raw -eq 'sc') { return $false }  # sc is Set-Content in PowerShell
-        if ($c.Raw -eq 'sc.exe') { if ($a -match '^\s*(query|queryex|qc|qdescription)\s') { continue }; return $false }
-        if ($ReadNative -contains $n) { continue }
+        if ($ReadNative -contains $n -or $c.Raw -eq 'sc.exe') {
+            # Every argument to a native tool must be a constant literal (no variables, subexpressions, or splats).
+            foreach ($e in $c.Elems) {
+                if ($e -is [System.Management.Automation.Language.ConstantExpressionAst]) { continue }
+                if ($e -is [System.Management.Automation.Language.CommandParameterAst] -and
+                    ($null -eq $e.Argument -or $e.Argument -is [System.Management.Automation.Language.ConstantExpressionAst])) { continue }
+                return $false
+            }
+            $argsList = @($c.Args)
+            if ($n -eq 'ipconfig') {
+                foreach ($arg in $argsList) {
+                    if ($arg -notmatch '^[/-](all|displaydns|allcompartments)$') { return $false }
+                }
+            } elseif ($n -eq 'route') {
+                if ($argsList.Count -lt 1 -or $argsList[0] -ne 'print') { return $false }
+                for ($i = 1; $i -lt $argsList.Count; $i++) {
+                    if ($argsList[$i] -notmatch '^([/-][46]|[0-9a-f.:/*]+)$') { return $false }
+                }
+            } elseif ($n -eq 'arp') {
+                if ($argsList.Count -lt 1 -or $argsList[0] -notmatch '^[/-][ag]$') { return $false }
+                for ($i = 1; $i -lt $argsList.Count; $i++) {
+                    if ($argsList[$i] -notmatch '^([/-]n|[0-9a-f.:]+)$') { return $false }
+                }
+            } elseif ($n -eq 'nbtstat') {
+                if ($argsList.Count -eq 1) {
+                    if ($argsList[0] -notmatch '^[/-][ncs]$') { return $false }
+                } elseif ($argsList.Count -eq 2) {
+                    if ($argsList[0] -notmatch '^[/-]a$' -or $argsList[1] -match '^[/-]') { return $false }
+                } else { return $false }
+            } elseif ($n -eq 'w32tm') {
+                if ($argsList.Count -lt 1) { return $false }
+                if ($argsList[0] -match '^[/-]tz$') {
+                    if ($argsList.Count -ne 1) { return $false }
+                } elseif ($argsList[0] -match '^[/-]query$') {
+                    for ($i = 1; $i -lt $argsList.Count; $i++) {
+                        if ($argsList[$i] -notmatch '^[/-](source|status|configuration|peers|verbose)$') { return $false }
+                    }
+                } else { return $false }
+            } elseif ($n -eq 'powercfg') {
+                if ($argsList.Count -lt 1) { return $false }
+                if ($argsList[0] -match '^[/-](l|list|a|availablesleepstates|getactivescheme|requests|aliases)$') {
+                    if ($argsList.Count -ne 1) { return $false }
+                } elseif ($argsList[0] -match '^[/-](q|query)$') {
+                    if ($argsList.Count -gt 4) { return $false }
+                    for ($i = 1; $i -lt $argsList.Count; $i++) {
+                        if ($argsList[$i] -notmatch '^[a-z0-9][a-z0-9_-]*$') { return $false }
+                    }
+                } else { return $false }
+            } elseif ($n -eq 'manage-bde') {
+                if ($argsList.Count -lt 1 -or $argsList.Count -gt 2 -or $argsList[0] -notmatch '^[/-]status$') { return $false }
+                if ($argsList.Count -eq 2 -and $argsList[1] -notmatch '^[a-z]:$') { return $false }
+            } elseif ($n -eq 'dsregcmd') {
+                if ($argsList.Count -ne 1 -or $argsList[0] -notmatch '^[/-]status$') { return $false }
+            } elseif ($n -eq 'gpresult') {
+                if ($argsList.Count -lt 1) { return $false }
+                for ($i = 0; $i -lt $argsList.Count; $i++) {
+                    $arg = $argsList[$i]
+                    if ($arg -match '^[/-](r|v|z)$') { continue }
+                    if ($arg -match '^[/-]scope:(computer|user)$') { continue }
+                    if ($arg -match '^[/-]scope$' -and ($i + 1) -lt $argsList.Count -and $argsList[$i + 1] -match '^(computer|user)$') { $i++; continue }
+                    return $false
+                }
+            } elseif ($c.Raw -eq 'sc.exe') {
+                if ($argsList.Count -lt 1 -or @('query', 'queryex', 'qc', 'qdescription') -notcontains $argsList[0]) { return $false }
+            }
+            continue
+        }
         # sort.exe /o file, where.exe ...: an .exe that isn't a known reporting tool.
         if ($c.Raw -like '*.exe') { return $false }
         if ($n -match $ReadVerbs -or $ReadNames -contains $n) { continue }
@@ -1504,11 +1624,11 @@ $DangerMembers = '^(delete|kill|remove|format|uninstall|terminate|clear|stop|shu
 function Test-Destructive([string]$cmd) {
     $ast = Get-CmdAst $cmd
     if ($null -eq $ast) { return $true }
-    foreach ($m in (Get-CmdMethods $ast)) { if ($m -match $DangerMembers) { return $true } }
+    foreach ($m in (Get-CmdMethods $ast)) { if ($m -eq '?' -or $m -match $DangerMembers) { return $true } }
     # [IO.File]::Replace / ::Move / ::WriteAllText, [scriptblock]::Create, [Diagnostics.Process]::Start ...
     foreach ($sc in (Get-CmdStaticCalls $ast)) {
         if ($sc -match '^(string|regex|text\.regularexpressions\.regex|math|convert|datetime|timespan|array|char|guid|int|int32|int64|double|decimal|version|io\.path)::') { continue }
-        if ($sc -match '::(replace|move|copy|write|append|create|start|delete|kill|set|encrypt|decrypt|open|load|exit)') { return $true }
+        if ($sc -match '::(replace|move|copy|write|append|create|start|delete|kill|set|encrypt|decrypt|open|load|exit|\?)') { return $true }
     }
     # ${function:x} = '...' / ${alias:x} / ${C:\file} = '...': code or a file written through a variable.
     foreach ($asg in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true))) {
@@ -1516,7 +1636,7 @@ function Test-Destructive([string]$cmd) {
             $asg.Left.VariablePath.DriveName -ne 'env') { return $true }
     }
     foreach ($c in (Get-CmdCalls $ast)) {
-        $n = $c.Name
+        $n = $c.Base
         $a = ' ' + ($c.Args -join ' ') + ' '
         if (-not $n) { return $true }
         if ($n -eq 'clear-host' -or $n -eq 'cls') { continue }
@@ -1524,27 +1644,48 @@ function Test-Destructive([string]$cmd) {
         if (@('foreach-object', '%', 'foreach') -contains $n) {
             foreach ($x in (Get-ForEachMembers $c)) { if ($x -match $DangerMembers -or $x -match '^[$?(-]') { return $true } }
         }
-        if ($n -match '^(remove|uninstall|disable|clear|reset|stop|unregister|dismount|suspend|revoke|block|restart|initialize|repair|format-volume|set-mppreference|add-mppreference|set-executionpolicy|set-acl|set-service|set-localuser|new-localuser|add-localgroupmember|set-itemproperty|new-itemproperty|rename-computer|add-computer|set-netfirewall|set-bitlocker|enable-bitlocker|invoke-expression|invoke-command|invoke-wmimethod|invoke-cimmethod|set-date|set-tpm|set-processmitigation|set-alias|new-alias)') { return $true }
-        if (@('rm', 'del', 'erase', 'rd', 'rmdir', 'ri', 'rp', 'rv', 'kill', 'spps', 'spsv', 'iex', 'icm', 'sc', 'format', 'diskpart', 'taskkill', 'shutdown',
+        if ($n -match '^(remove|uninstall|disable|clear|reset|stop|unregister|dismount|suspend|revoke|block|restart|initialize|repair|format-volume|set-mppreference|add-mppreference|set-executionpolicy|set-acl|set-service|set-localuser|new-localuser|add-localgroupmember|set-itemproperty|new-itemproperty|rename-computer|add-computer|set-netfirewall|set-bitlocker|enable-bitlocker|invoke-expression|invoke-command|invoke-wmimethod|invoke-cimmethod|invoke-item|add-type|set-date|set-tpm|set-processmitigation|set-alias|new-alias)') { return $true }
+        if (@('rm', 'del', 'erase', 'rd', 'rmdir', 'ri', 'rp', 'rv', 'kill', 'spps', 'spsv', 'iex', 'icm', 'ii', 'format', 'diskpart', 'taskkill', 'shutdown',
                 'bcdedit', 'takeown', 'icacls', 'cacls', 'cipher', 'vssadmin', 'wbadmin', 'fsutil', 'mountvol', 'bootrec', 'reagentc', 'cmd', 'powershell',
                 'pwsh', 'wmic', 'logoff', 'bcdboot', 'diskmgmt', 'sdelete', 'clear-recyclebin', 'net1', 'clc', 'cli', 'clp', 'clv', 'sp', 'sal', 'nal',
                 'wscript', 'cscript', 'mshta', 'rundll32', 'regsvr32') -contains $n) { return $true }
-        # Start-Process is fine for an app, not as a way round this list (Start-Process cmd '/c del ...') or to elevate.
-        if (@('start-process', 'saps', 'start') -contains $n -and
-            ($a -match '[ \\/](cmd|powershell|pwsh|wscript|cscript|mshta|rundll32|regsvr32|reg|sc|net|net1|msiexec|schtasks|wmic|diskpart|format|bcdedit|takeown|icacls|shutdown|taskkill|certutil|bitsadmin)(\.exe)? ' -or
-             @($c.Params | Where-Object { $_ -match '^v' }).Count -gt 0)) { return $true }
-        if ($n -eq 'manage-bde' -and $a -notmatch ' -status ') { return $true }
+        if ($n -eq 'sc' -and $c.Raw -notlike '*.exe') { return $true }
+        # Start-Process is fine for an app, not as a way round this list (Start-Process cmd '/c del ...', -FilePath:cmd.exe, $exe) or to elevate.
+        if (@('start-process', 'saps', 'start') -contains $n) {
+            if (@($c.Params | Where-Object { $_ -match '^v' }).Count -gt 0) { return $true }
+            $targetAst = $null
+            for ($i = 0; $i -lt $c.Elems.Count; $i++) {
+                $e = $c.Elems[$i]
+                if ($e -is [System.Management.Automation.Language.VariableExpressionAst] -and $e.Splatted) { return $true }
+                if ($e -is [System.Management.Automation.Language.CommandParameterAst]) {
+                    $pn = $e.ParameterName.ToLower()
+                    if ('filepath'.StartsWith($pn)) {
+                        if ($null -ne $e.Argument) { $targetAst = $e.Argument }
+                        elseif (($i + 1) -lt $c.Elems.Count) { $i++; $targetAst = $c.Elems[$i] }
+                        else { return $true }
+                    } elseif ($null -eq $e.Argument -and -not ('nonewwindow'.StartsWith($pn) -or 'passthru'.StartsWith($pn) -or 'usenewenvironment'.StartsWith($pn) -or 'wait'.StartsWith($pn))) {
+                        $i++
+                    }
+                    continue
+                }
+                if ($null -eq $targetAst) { $targetAst = $e }
+            }
+            if ($null -eq $targetAst -or $targetAst -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) { return $true }
+            $tBase = (($targetAst.Value.ToLower() -replace '^.*[\\/]', '') -replace '\.exe$', '')
+            if (@('cmd', 'powershell', 'pwsh', 'wscript', 'cscript', 'mshta', 'rundll32', 'regsvr32', 'reg', 'sc', 'net', 'net1', 'msiexec', 'schtasks', 'wmic', 'diskpart', 'format', 'bcdedit', 'takeown', 'icacls', 'shutdown', 'taskkill', 'certutil', 'bitsadmin') -contains $tBase) { return $true }
+        }
+        if ($n -eq 'manage-bde' -and $a -notmatch ' [/-]status ') { return $true }
         if ($n -eq 'reg' -and $a -match ' (delete|add|import|restore|load|unload|copy) ') { return $true }
         if ($n -eq 'net' -and $a -match ' (user|localgroup|group|stop|share|accounts|use) ') { return $true }
         if ($n -eq 'netsh' -and $a -match ' (set|delete|add|reset|del) ') { return $true }
-        if ($c.Raw -eq 'sc.exe' -and $a -match ' (delete|stop|config|create|failure|sdset|pause) ') { return $true }
-        if ($n -eq 'msiexec' -and $a -match ' /(x|uninstall)') { return $true }
+        if ($n -eq 'sc' -and $c.Raw -like '*.exe' -and $a -match ' (delete|stop|config|create|failure|sdset|pause) ') { return $true }
+        if ($n -eq 'msiexec' -and $a -match ' [/-](x|uninstall)') { return $true }
         if (@('winget', 'choco', 'scoop') -contains $n -and $a -match ' (uninstall|remove|rm) ') { return $true }
-        if ($n -eq 'schtasks' -and $a -match ' /(delete|change|create)') { return $true }
+        if ($n -eq 'schtasks' -and $a -match ' [/-](delete|change|create)') { return $true }
         if ($n -eq 'wevtutil' -and $a -match ' (cl|clear-log|um|sl) ') { return $true }
-        if ($n -eq 'robocopy' -and $a -match ' /(mir|purge|move|mov)') { return $true }
-        if ($n -eq 'dism' -and $a -match ' /(remove|disable|cleanup-image|set)') { return $true }
-        if ($n -eq 'ipconfig' -and $a -match ' /release') { return $true }
+        if ($n -eq 'robocopy' -and $a -match ' [/-](mir|purge|move|mov)') { return $true }
+        if ($n -eq 'dism' -and $a -match ' [/-](remove|disable|cleanup-image|set)') { return $true }
+        if ($n -eq 'ipconfig' -and $a -match ' [/-]release') { return $true }
     }
     return $false
 }
@@ -1645,7 +1786,7 @@ function Reap-Stopping {
 
 function Step-Jobs {
     Reap-Stopping
-    $finished = @()   # Ids of the jobs handled in this pass
+    $finished = New-Object System.Collections.ArrayList   # job objects handled in this pass
     foreach ($job in @($S.Jobs)) {
         # Stop-Jobs (from a dropped link inside this loop) may have taken this job already.
         $stillOpen = @($S.Jobs | Where-Object { [object]::ReferenceEquals($_, $job) }).Count -gt 0
@@ -1654,7 +1795,7 @@ function Step-Jobs {
         $done = $job.Handle.IsCompleted
         $timedOut = -not $done -and ((Get-Date) - $job.Started).TotalSeconds -gt 120
         if (-not $done -and -not $timedOut) { continue }
-        $finished += $job.Id
+        [void]$finished.Add($job)
         $out = ''
         $ok = $true
         $stopped = $false
@@ -1689,7 +1830,14 @@ function Step-Jobs {
     }
     # Re-read $S.Jobs: Send-Pet can drop the link, and Stop-Jobs then empties the list.
     # Writing back a list built before the loop would bring those disposed jobs back.
-    $S.Jobs = @($S.Jobs | Where-Object { $finished -notcontains $_.Id })
+    $S.Jobs = @($S.Jobs | Where-Object {
+        $cand = $_
+        $doneJob = $false
+        foreach ($f in $finished) {
+            if ([object]::ReferenceEquals($cand, $f)) { $doneJob = $true; break }
+        }
+        -not $doneJob
+    })
 }
 
 # Stops every running command. With $why (access went back to Read) the PET is
@@ -1720,8 +1868,21 @@ function Wait-Stopping {
 # --- NET: Share PC Internet (the PC dials both ends; nothing listens here) --------
 
 # Addresses that are this PC itself: loopback, "any", and every address of its own adapters.
+# Accepts either an IPAddress or a hostname/IP string.
 function Test-OwnAddress($ip) {
     if ($null -eq $ip) { return $true }
+    if ($ip -is [string]) {
+        $h = $ip.Trim('[', ']').ToLower()
+        if (-not $h -or $h -eq 'localhost' -or $h -like '*.localhost') { return $true }
+        $parsed = $null
+        if ([System.Net.IPAddress]::TryParse($h, [ref]$parsed)) { return (Test-OwnAddress $parsed) }
+        try {
+            $addrs = @([System.Net.Dns]::GetHostAddresses($h))
+            if ($addrs.Count -eq 0) { return $true }
+            foreach ($a in $addrs) { if (Test-OwnAddress $a) { return $true } }
+            return $false
+        } catch { return $true }
+    }
     if ($ip.IsIPv4MappedToIPv6) { $ip = $ip.MapToIPv4() }
     if ([System.Net.IPAddress]::IsLoopback($ip) -or $ip.Equals([System.Net.IPAddress]::Any) -or $ip.Equals([System.Net.IPAddress]::IPv6Any)) { return $true }
     try {
@@ -1742,24 +1903,26 @@ function Start-TunnelConnect($t, $ip) {
 }
 
 function Open-Tunnel($id, [string]$targetHost, [int]$targetPort) {
-    if (-not $S.Net) { Send-Pet ([ordered]@{ t = 'net_fail'; id = $id }); return }
+    if (-not $S.Net -or -not $targetHost -or $targetPort -lt 1 -or $targetPort -gt 65535 -or $S.Tunnels.Count -ge 64) {
+        Send-Pet ([ordered]@{ t = 'net_fail'; id = $id }); return
+    }
     # Sharing the internet never opens this PC's own local services to the PET.
     # The name is resolved here first and the tunnel dials that address, so a
     # name that points back at this PC (localhost, its own name, a DNS record for
     # 127.0.0.1 or its LAN address) is refused like the address itself.
-    $tunnel = @{ Id = $id; Host = $targetHost; Port = $targetPort; Target = $null; Pet = $null; Phase = 'resolve'; Started = Get-Date; Tasks = @() }
+    $tunnel = @{ Id = $id; Host = $targetHost; Port = $targetPort; Target = $null; Pet = $null; Phase = 'resolve'; Started = Get-Date; Tasks = @(); HalfClosed = @($false, $false) }
     $ip = $null
     if ([System.Net.IPAddress]::TryParse($targetHost.Trim('[', ']'), [ref]$ip)) {
         if (Test-OwnAddress $ip) {
             Add-Log "PET asked to reach $targetHost on this PC; refused"
             Send-Pet ([ordered]@{ t = 'net_fail'; id = $id }); return
         }
-        Start-TunnelConnect $tunnel $ip
+        try { Start-TunnelConnect $tunnel $ip } catch { Close-Tunnel $tunnel; Send-Pet ([ordered]@{ t = 'net_fail'; id = $id }); return }
     } elseif ($targetHost -eq 'localhost' -or $targetHost -like '*.localhost') {
         Add-Log "PET asked to reach $targetHost on this PC; refused"
         Send-Pet ([ordered]@{ t = 'net_fail'; id = $id }); return
     } else {
-        $tunnel.Tasks = @([System.Net.Dns]::GetHostAddressesAsync($targetHost))
+        try { $tunnel.Tasks = @([System.Net.Dns]::GetHostAddressesAsync($targetHost)) } catch { Send-Pet ([ordered]@{ t = 'net_fail'; id = $id }); return }
     }
     $S.Tunnels += $tunnel
 }
@@ -1806,6 +1969,7 @@ function Step-Tunnels {
                 $ps.Write($hello, 0, $hello.Length)
                 $ts = $t.Target.GetStream()
                 $t.Tasks = @($ps.CopyToAsync($ts), $ts.CopyToAsync($ps))
+                $t.HalfClosed = @($false, $false)
             } catch {
                 # The PET side died before the hello went out: this tunnel is over, the rest go on.
                 Close-Tunnel $t
@@ -1814,10 +1978,24 @@ function Step-Tunnels {
             }
             $t.Phase = 'open'
             $left += $t
-        } elseif (@($t.Tasks | Where-Object { $_.IsCompleted }).Count -gt 0) {
-            Close-Tunnel $t
         } else {
-            $left += $t
+            $t0 = $t.Tasks[0]
+            $t1 = $t.Tasks[1]
+            if ($t0.IsFaulted -or $t0.IsCanceled -or $t1.IsFaulted -or $t1.IsCanceled) {
+                Close-Tunnel $t
+            } elseif ($t0.IsCompleted -and $t1.IsCompleted) {
+                Close-Tunnel $t
+            } else {
+                if ($t0.IsCompleted -and -not $t.HalfClosed[0]) {
+                    $t.HalfClosed[0] = $true
+                    try { $t.Target.Client.Shutdown([System.Net.Sockets.SocketShutdown]::Send) } catch { }
+                }
+                if ($t1.IsCompleted -and -not $t.HalfClosed[1]) {
+                    $t.HalfClosed[1] = $true
+                    try { $t.Pet.Client.Shutdown([System.Net.Sockets.SocketShutdown]::Send) } catch { }
+                }
+                $left += $t
+            }
         }
     }
     $S.Tunnels = $left
@@ -1992,28 +2170,36 @@ function Start-Play($msg) {
     $title = [string](Get-Field $msg 'title')
     $url = [string](Get-Field $msg 'url')
     if (-not $url) { return }
+    $petHosts = @($Pet)
+    try { if ($S.Client -and $S.Client.Client.RemoteEndPoint) { $petHosts += $S.Client.Client.RemoteEndPoint.Address.ToString() } } catch { }
     if ($kind -eq 'game') {
         # RomM's web player in the default browser, logged in through the PET's
         # relay, opened on 127.0.0.1 so the browser treats it as secure (see JackInLoopback).
+        $u = $null
+        if (-not [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$u) -or $u.Scheme -ne 'http' -or $petHosts -notcontains $u.Host) {
+            Add-Log "game link isn't an http link on the PET ($url); not opening it"
+            return
+        }
         $open = $url
         try {
-            $u = [Uri]$url
-            $petHosts = @($Pet)
-            try { $petHosts += $S.Client.Client.RemoteEndPoint.Address.ToString() } catch { }
-            if ($petHosts -notcontains $u.Host) {
-                Add-Log "game link isn't on the PET ($($u.Host)); not opening it"
-                return
-            }
             if (-not $u.IsLoopback) {
                 $lp = $Loop.Start(7345, $u.Host, $u.Port)
                 if ($lp -gt 0) { $open = 'http://127.0.0.1:' + $lp + $u.PathAndQuery }
                 else { Add-Log "couldn't open a local port for the game; trying the PET's address (some cores need HTTPS there)" }
             }
-        } catch { Add-Log "game link: $($_.Exception.Message)" }
+        } catch {
+            Add-Log "game link: $($_.Exception.Message)"
+            return
+        }
         Start-Process $open | Out-Null
         Add-Log "opened $title in your browser (RomM web player via the PET, $open)"
         $direct = [string](Get-Field $msg 'direct')
         if ($direct) { Add-Log "if it doesn't load, RomM itself: $direct" }
+        return
+    }
+    $vu = $null
+    if (-not [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$vu) -or $vu.Scheme -ne 'http' -or $petHosts -notcontains $vu.Host) {
+        Add-Log "video link isn't an http link on the PET ($url); not opening it"
         return
     }
     $item = [string](Get-Field $msg 'item')
@@ -2029,7 +2215,7 @@ function Start-Play($msg) {
     $Play.Reported = Get-Date
     $p = Get-Player
     if ($null -eq $p) {
-        # No player control: hand the stream to whatever plays video here.
+        # No player control: hand the stream to whatever plays video here (already verified http on $petHosts).
         Start-Process $url | Out-Null
         Add-Log "playing $title in your default player"
         $Play.On = $true
@@ -2045,7 +2231,13 @@ function Start-Play($msg) {
     # this one play and deletes it on stop).
     $via = 'the PET'
     $directUrl = [string](Get-Field $msg 'direct_url')
-    if ($directUrl -and (Test-DirectUrl $directUrl)) { $url = $directUrl; $via = 'Jellyfin directly' }
+    if ($directUrl) {
+        $du = $null
+        if ([Uri]::TryCreate($directUrl, [UriKind]::Absolute, [ref]$du) -and $du.Scheme -in @('http', 'https') -and -not (Test-OwnAddress $du.Host) -and (Test-DirectUrl $directUrl)) {
+            $url = $directUrl
+            $via = 'Jellyfin directly'
+        }
+    }
     $Play.On = $true
     $EscFilter.Armed = $true
     $nowLabel.Text = '  NOW PLAYING: ' + $title + $(if ($Play.Seekable) { '' } else { '   (converted on the server: use -10s/+10s to jump)' })
@@ -2131,7 +2323,7 @@ $btnFwd10.Add_Click({ Seek-Play 10 })
 
 function Drop-Link([string]$why) {
     if ($S.Client) { try { $S.Client.Close() } catch { } }
-    $S.Client = $null; $S.Stream = $null; $S.Writer = $null; $S.Buffer = ''; $S.Decoder = $null
+    $S.Client = $null; $S.Stream = $null; $S.Writer = $null; [void]$S.Buffer.Clear(); $S.Decoder = $null
     $S.Agent = $false
     $S.MirrorSent = $false
     if ($S.Linked) {
@@ -2311,14 +2503,18 @@ function Read-LinkBusy {
         $bytes = New-Object byte[] 65536
         $chars = New-Object char[] 65536
         if (-not $S.Decoder) { $S.Decoder = [System.Text.Encoding]::UTF8.GetDecoder() }
-        $text = New-Object System.Text.StringBuilder
         while ($S.Stream.DataAvailable) {
             $got = $S.Stream.Read($bytes, 0, $bytes.Length)
             if ($got -le 0) { break }
             $count = $S.Decoder.GetChars($bytes, 0, $got, $chars, 0)
-            [void]$text.Append($chars, 0, $count)
+            [void]$S.Buffer.Append($chars, 0, $count)
+            if ($S.Buffer.Length -gt 4194304) {
+                $S.AskStale = $true
+                [void]$S.Buffer.Clear()
+                return
+            }
         }
-        $all = $S.Buffer + $text.ToString()
+        $all = $S.Buffer.ToString()
         $keep = New-Object System.Text.StringBuilder
         $at = 0
         while (($nl = $all.IndexOf("`n", $at)) -ge 0) {
@@ -2331,7 +2527,8 @@ function Read-LinkBusy {
             if ($line -match '^\s*\{"t":"(jackout|drop|bye)"') { $S.AskStale = $true }
             [void]$keep.Append($line).Append("`n")
         }
-        $S.Buffer = $keep.ToString() + $all.Substring($at)
+        if ($at -lt $all.Length) { [void]$keep.Append($all, $at, $all.Length - $at) }
+        $S.Buffer = $keep
         Flush-Frame
     } catch {
         $S.AskStale = $true
@@ -2357,7 +2554,9 @@ function Step-Link {
         $S.Writer.AutoFlush = $true
         $S.Writer.NewLine = "`n"
         $S.Linked = $true
-        $os = (Get-CimInstance Win32_OperatingSystem).Caption -replace '^Microsoft ', ''
+        $os = ''
+        try { $os = ((Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).Caption -replace '^Microsoft ', '').Trim() } catch { }
+        if (-not $os) { $os = [Environment]::OSVersion.VersionString }
         # `time`: this PC's clock (the PET has none of its own; it only takes it from a
         # PC it trusts, or when its own is certainly wrong). `trust`: the token from [T].
         Send-Pet ([ordered]@{ t = 'hello'; host = $env:COMPUTERNAME; os = $os; user = $env:USERNAME
@@ -2381,15 +2580,24 @@ function Step-Link {
             $n = $S.Stream.Read($bytes, 0, $bytes.Length)
             if ($n -le 0) { break }
             $count = $S.Decoder.GetChars($bytes, 0, $n, $chars, 0)
-            $S.Buffer += New-Object System.String($chars, 0, $count)
-        }
-        while ($S.Stream -and ($i = $S.Buffer.IndexOf("`n")) -ge 0) {
-            $line = $S.Buffer.Substring(0, $i).Trim()
-            $S.Buffer = $S.Buffer.Substring($i + 1)
-            if ($line) {
-                # One message the app can't handle is logged, not treated as a lost link.
-                try { On-Line $line } catch { Add-Log "skipped a PET message: $($_.Exception.Message)" }
+            [void]$S.Buffer.Append($chars, 0, $count)
+            if ($S.Buffer.Length -gt 4194304) {
+                Drop-Link 'message too large'
+                return
             }
+        }
+        if ($S.Stream -and $S.Buffer.Length -gt 0) {
+            $text = $S.Buffer.ToString()
+            $at = 0
+            while ($S.Stream -and ($nl = $text.IndexOf("`n", $at)) -ge 0) {
+                $line = $text.Substring($at, $nl - $at).Trim()
+                $at = $nl + 1
+                if ($line) {
+                    # One message the app can't handle is logged, not treated as a lost link.
+                    try { On-Line $line } catch { Add-Log "skipped a PET message: $($_.Exception.Message)" }
+                }
+            }
+            if ($S.Stream -and $at -gt 0) { [void]$S.Buffer.Remove(0, $at) }
         }
         Flush-Frame
     } catch {
@@ -2416,10 +2624,15 @@ $adminLink.Add_LinkClicked({
     Add-Log 'admin: handing over to the elevated copy'
     # The elevated copy dials the PET itself; this one leaves quietly, and tells the PET so.
     $S.Closing = $true
+    Stop-Mic $false
+    Stop-Play
     if ($S.Agent) { Send-Pet ([ordered]@{ t = 'abort' }) }
     Send-Pet ([ordered]@{ t = 'bye'; why = 'admin handover' })
+    $S.Full = $false
     Stop-Jobs
     Stop-Sharing
+    $Loop.Stop()
+    if ($S.Client) { try { $S.Client.Close() } catch { } }
     $timer.Stop()
     Wait-Stopping
     $form.Close()
@@ -2490,7 +2703,8 @@ $btnVoice.Add_Click({
 
 $btnOut.Add_Click({ Add-Log 'you pressed JACK OUT'; Jack-Out 'PC' })
 # JackIn.cmd waits for this file: it means the window really came up.
-$form.Add_Shown({ try { Set-Content -LiteralPath (Join-Path $env:TEMP 'JackIn-ready.txt') -Value $PID -ErrorAction Stop } catch { } })
+$script:ReadyPath = $(if ($ReadyFile) { $ReadyFile } else { Join-Path $env:TEMP 'JackIn-ready.txt' })
+$form.Add_Shown({ try { Set-Content -LiteralPath $script:ReadyPath -Value $PID -ErrorAction Stop } catch { } })
 $form.Add_FormClosing({ if (-not $S.Closing) { Jack-Out 'window closed' } })
 
 # --- run -------------------------------------------------------------------------
@@ -2579,7 +2793,19 @@ $timer.Start()
 [void]$form.ShowDialog()
 $timer.Dispose()
 if ($script:Voice) { $script:Voice.Dispose() }
+if ($script:CpuCounter) { try { $script:CpuCounter.Dispose() } catch { } }
 Clear-Mirror
+foreach ($p in @($portrait, $miniFace, $infoArt)) {
+    if ($p -and $p.Image) { $old = $p.Image; $p.Image = $null; $old.Dispose() }
+}
+foreach ($r in $script:ChipRows) {
+    if ($r.Art -and $r.Art.Image) { $old = $r.Art.Image; $r.Art.Image = $null; $old.Dispose() }
+}
+$tips.Dispose()
+$form.Dispose()
+foreach ($b in @($script:BrushCache.Values)) { try { $b.Dispose() } catch { } }
+$script:BrushCache.Clear()
+foreach ($f in @($script:FontCache.Values)) { try { $f.Dispose() } catch { } }
+$script:FontCache.Clear()
 if ($AliceImg) { $AliceImg.Dispose() }
 $Fonts.Dispose()
-$form.Dispose()

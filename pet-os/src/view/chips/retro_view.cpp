@@ -37,11 +37,25 @@ std::string label_for(const RetroChip& retro, const std::string& slug) {
     return RetroChip::short_label(slug, slug);
 }
 
+int text_cols(const char* value) {
+    int cols = 0;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(value); *p; ++p) {
+        if ((*p & 0xC0) != 0x80) ++cols;
+    }
+    return cols;
+}
+
 } // namespace
 
 RetroView::RetroView(lv_obj_t* root, const AliceFonts& fonts) : fonts_(fonts) {
     frame_ = make_chip_frame(root, kRetroTheme, fonts_);
     body_ = layer(frame_.body, 0, 0, 320, 139);
+}
+
+RetroView::~RetroView() {
+    if (frame_.screen && lv_is_initialized()) {
+        lv_obj_delete(frame_.screen);
+    }
 }
 
 void RetroView::render(const viewmodel::ChipModule& chip) {
@@ -69,15 +83,14 @@ int RetroView::wrapped(const std::string& value, uint32_t color, int x, int y, i
 }
 
 int RetroView::pill(const char* label, int x, int y, bool filled) {
-    lv_obj_t* b = box(body_, x, y, 0, 15, filled ? kRetroTheme.text : kRetroTheme.bg_bottom);
-    lv_obj_set_size(b, LV_SIZE_CONTENT, 15);
+    const int w = text_cols(label) * kGlyphW + 12;
+    lv_obj_t* b = box(body_, x, y, w, 15, filled ? kRetroTheme.text : kRetroTheme.bg_bottom);
     lv_obj_set_style_pad_hor(b, 5, 0);
     set_border(b, 1, filled ? kRetroTheme.text : kGoldDim);
     lv_obj_set_style_radius(b, 3, 0);
     lv_obj_t* t = text(b, label, fonts_.small, filled ? kInkDark : kRetroTheme.text, 0, 0);
     lv_obj_align(t, LV_ALIGN_LEFT_MID, 0, 0);
-    lv_obj_update_layout(b);
-    return x + lv_obj_get_width(b) + 6;
+    return x + w + 6;
 }
 
 lv_obj_t* RetroView::poster(const RetroChip::Game& game, int x, int y, int w, int h, bool selected) {
@@ -91,9 +104,7 @@ lv_obj_t* RetroView::poster(const RetroChip::Game& game, int x, int y, int w, in
     // Wrapped here at spaces (LVGL would break inside a word), "..." only at the end.
     const int text_w = w - 6;
     const int lines = h >= 100 ? 4 : 3;
-    lv_point_t glyph{};
-    lv_text_get_size(&glyph, "MMMMMMMMMM", fonts_.small, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-    const size_t cols = glyph.x > 0 ? static_cast<size_t>(text_w * 10 / glyph.x) : 10;
+    const size_t cols = static_cast<size_t>(std::max(1, text_w / kGlyphW));
     lv_obj_t* title = text(p, RetroChip::wrap_title(game.name, cols, static_cast<size_t>(lines)), fonts_.small, kWhite, 0, 0);
     lv_label_set_long_mode(title, LV_LABEL_LONG_CLIP);
     lv_obj_set_width(title, text_w);
@@ -116,24 +127,24 @@ void RetroView::render_library(const RetroChip& retro) {
     if (retro.search().empty() && retro.has_more()) count += "/" + std::to_string(retro.total_games());
     lv_label_set_text(frame_.tag, (tab + " · " + count).c_str());
     lv_label_set_text(frame_.footer, retro.searching() ? "type to search [↵]done [ESC]clear"
-                                                       : "[↑↓]game [←→]page [TAB]system [/]find [↵]open");
+                                                       : "[↑↓]game [←→]pg [TAB]system [/]find [↵]open");
 
     // Tabs: scroll so the current one is always visible.
     int x = 6;
     const size_t first_tab = retro.platform() > 5 ? retro.platform() - 5 : 0;
     for (size_t i = first_tab; i < platforms.size() && x < 300; ++i) {
         const bool sel = i == retro.platform();
-        lv_obj_t* t = box(body_, x, 4, 0, 13, sel ? kRetroTheme.text : kRetroTheme.bg_bottom);
-        lv_obj_set_size(t, LV_SIZE_CONTENT, 13);
+        const int w = text_cols(platforms[i].label.c_str()) * kGlyphW + 10;
+        lv_obj_t* t = box(body_, x, 4, w, 13, sel ? kRetroTheme.text : kRetroTheme.bg_bottom);
         lv_obj_set_style_pad_hor(t, 4, 0);
         set_border(t, 1, sel ? kRetroTheme.text : kGoldDim);
         lv_obj_set_style_radius(t, 3, 0);
         lv_obj_t* l = text(t, platforms[i].label, fonts_.small, sel ? kInkDark : kRetroTheme.text, 0, 0);
         lv_obj_align(l, LV_ALIGN_LEFT_MID, 0, 0);
-        lv_obj_update_layout(t);
-        x += lv_obj_get_width(t) + 4;
+        x += w + 4;
     }
 
+    const bool show_search = retro.searching() || !retro.search().empty();
     if (games.empty() && retro.loading_more()) {
         wrapped(retro.search().empty() ? "loading games..." : "searching more games...", kRetroTheme.text, kLeft, 40, 304);
     } else if (games.empty()) {
@@ -148,20 +159,19 @@ void RetroView::render_library(const RetroChip& retro) {
         constexpr int kBadgeW = 30;
         const size_t sel = retro.selected();
         const size_t first = RetroChip::list_first(games.size(), sel, RetroChip::kListRows);
-        lv_point_t glyph{};
-        lv_text_get_size(&glyph, "MMMMMMMMMM", fonts_.small, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
         const int title_w = 304 - kBadgeW - 6;
-        const size_t cols = glyph.x > 0 ? static_cast<size_t>(title_w * 10 / glyph.x) : 30;
+        const size_t cols = static_cast<size_t>(std::max(1, title_w / kGlyphW));
         for (size_t row = 0; row < RetroChip::kListRows && first + row < games.size(); ++row) {
             const size_t i = first + row;
             const RetroChip::Game& game = *games[i];
             const bool on = i == sel;
             const int y = kRowTop + static_cast<int>(row) * kRowStep;
-            tap_target(body_, kLeft, y, 304, kRowH, static_cast<int>(i) - static_cast<int>(sel), true);
+            tap_target(body_, kLeft, y, 304, kRowH, static_cast<int>(i) - static_cast<int>(sel), false);
             lv_obj_t* r = box(body_, kLeft, y, 304, kRowH, on ? kRetroTheme.text : kRetroTheme.bg_bottom);
             set_border(r, 1, on ? kRetroTheme.text : 0x55555f);
             lv_obj_set_style_radius(r, 3, 0);
-            lv_obj_t* badge = text(r, RetroChip::short_label(game.platform, game.platform), fonts_.small, on ? kInkDark : kGoldDim, 4, 1);
+            text(r, clip_cols(RetroChip::short_label(game.platform, game.platform), 4), fonts_.small,
+                 on ? kInkDark : kGoldDim, 4, 1);
             lv_obj_t* title = text(r, RetroChip::wrap_title(game.name, cols, 1), fonts_.small, on ? kInkDark : kWhite, kBadgeW + 2, 1);
             lv_label_set_long_mode(title, LV_LABEL_LONG_CLIP);
             lv_obj_set_width(title, title_w);
@@ -171,10 +181,10 @@ void RetroView::render_library(const RetroChip& retro) {
         if (g->year > 0) line += " · " + std::to_string(g->year);
         if (retro.downloaded(*g)) line += " · on PET";
         if (retro.loading_more() && sel + 1 >= games.size()) line = "loading more...";
-        text(body_, clip_cols(line, 43), fonts_.small, kWhite, kLeft, 126);
+        text(body_, clip_cols(line, show_search ? 24 : 43), fonts_.small, kWhite, kLeft, 126);
     }
-    if (retro.searching() || !retro.search().empty()) {
-        lv_obj_t* s = box(body_, 180, 126, 132, 14, kRetroTheme.bar);
+    if (show_search) {
+        lv_obj_t* s = box(body_, 180, 125, 132, 13, kRetroTheme.bar);
         set_border(s, 1, kRetroTheme.text);
         lv_obj_set_style_radius(s, 3, 0);
         text(s, clip_cols("/" + retro.search() + (retro.searching() ? "_" : ""), 17), fonts_.small, kRetroTheme.text, 4, 0);
@@ -199,21 +209,18 @@ void RetroView::render_details(const RetroChip& retro) {
     text(body_, facts, fonts_.small, kRetroTheme.text, kX, y + 1);
     y += 14;
     const bool on_pet = retro.downloaded(*g);
-    lv_obj_t* l = text(body_, "On PET: ", fonts_.small, kRetroTheme.text, kX, y);
-    lv_obj_update_layout(l);
+    text(body_, "On PET: ", fonts_.small, kRetroTheme.text, kX, y);
     text(body_, on_pet ? "yes, plays offline" : "no, downloads first", fonts_.small, on_pet ? kGreen : kYellow,
-         kX + lv_obj_get_width(l), y);
+         kX + 8 * kGlyphW, y);
     y += 14;
     bool save_good = false;
     const std::string save = retro.save_text(save_good);
-    l = text(body_, "Save: ", fonts_.small, kRetroTheme.text, kX, y);
-    lv_obj_update_layout(l);
-    text(body_, clip_cols(save, 24), fonts_.small, save_good ? kGreen : kWhite, kX + lv_obj_get_width(l), y);
+    text(body_, "Save: ", fonts_.small, kRetroTheme.text, kX, y);
+    text(body_, clip_cols(save, 24), fonts_.small, save_good ? kGreen : kWhite, kX + 6 * kGlyphW, y);
     y += 14;
     const std::string fit = RetroChip::fit_text(g->platform);
-    l = text(body_, "Fit: ", fonts_.small, kRetroTheme.text, kX, y);
-    lv_obj_update_layout(l);
-    text(body_, fit, fonts_.small, fit.rfind("1:1", 0) == 0 ? kGreen : kYellow, kX + lv_obj_get_width(l), y);
+    text(body_, "Fit: ", fonts_.small, kRetroTheme.text, kX, y);
+    text(body_, fit, fonts_.small, fit.rfind("1:1", 0) == 0 ? kGreen : kYellow, kX + 5 * kGlyphW, y);
     y += 18;
     if (downloading) {
         text(body_, retro.status(), fonts_.small, kYellow, kX, y);
@@ -222,7 +229,14 @@ void RetroView::render_details(const RetroChip& retro) {
     }
     const int next = pill("↵ Play", kX, y, retro.details_play());
     if (!on_pet) pill("O Keep offline", next, y, !retro.details_play());
-    if (!retro.status().empty()) wrapped(clip_cols(retro.status(), 60), kRetroTheme.text, kX, y + 18, kW);
+    if (!retro.status().empty()) {
+        const int sy = y + 18;
+        const int max_h = std::max(12, 139 - sy);
+        lv_obj_t* st = text(body_, clip_cols(retro.status(), 60), fonts_.small, kRetroTheme.text, kX, sy);
+        lv_label_set_long_mode(st, LV_LABEL_LONG_WRAP);
+        lv_obj_set_size(st, kW, max_h);
+        lv_obj_set_style_text_line_space(st, 1, 0);
+    }
     lv_label_set_text(frame_.footer, on_pet ? "[↵]play [ESC]back" : "[←→]pick [↵]go [O]offline [ESC]back");
 }
 

@@ -10,7 +10,7 @@ include(GNUInstallDirs)
 # "TemplateApp" values that would otherwise silently win.
 
 set(APP_DISPLAY_NAME "PET-os" CACHE STRING "Human-readable application name used by launchers and package filename" FORCE)
-set(APP_DEBIAN_REVISION "rev32" CACHE STRING "Debian package revision/vendor suffix")
+set(APP_DEBIAN_REVISION "rev32" CACHE STRING "Debian package revision/vendor suffix" FORCE)
 set(APP_DEBIAN_ARCHITECTURE "arm64" CACHE STRING "Debian package architecture")
 set(APP_MAINTAINER "Holden <netholden@gmail.com>" CACHE STRING "Debian package maintainer" FORCE)
 set(APP_PACKAGE_DESCRIPTION "PET-os: Navi home, chat with Alice, net scan, battle chips" CACHE STRING "Debian package summary" FORCE)
@@ -78,9 +78,14 @@ install(PROGRAMS "${CMAKE_CURRENT_SOURCE_DIR}/jackin/usb-gadget.sh"
     DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/pet-os"
 )
 # macOS/Linux client, launchers and README; usb-gadget.sh copies these onto the drive.
-install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/jackin/unix/"
+install(PROGRAMS
+    "${CMAKE_CURRENT_SOURCE_DIR}/jackin/unix/JackIn.command"
+    "${CMAKE_CURRENT_SOURCE_DIR}/jackin/unix/JackIn.sh"
+    "${CMAKE_CURRENT_SOURCE_DIR}/jackin/unix/jackin-client.sh"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/pet-os/jackin/unix"
-    FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
+)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/jackin/unix/README.txt"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/pet-os/jackin/unix"
 )
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/jackin/windows"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/pet-os/jackin"

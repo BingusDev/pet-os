@@ -18,17 +18,19 @@ namespace view {
 
 // Decodes a PNG into LVGL's ARGB8888 byte order (B, G, R, A, straight alpha).
 bool load_png(const std::filesystem::path& path, ImageAsset& out) {
+    out = ImageAsset{};
     png_image image{};
     image.version = PNG_IMAGE_VERSION;
     if (!png_image_begin_read_from_file(&image, path.string().c_str())) {
         return false;
     }
     image.format = PNG_FORMAT_BGRA;
-    out.pixels.assign(PNG_IMAGE_SIZE(image), 0);
-    if (!png_image_finish_read(&image, nullptr, out.pixels.data(), 0, nullptr)) {
+    std::vector<uint8_t> pixels(PNG_IMAGE_SIZE(image), 0);
+    if (!png_image_finish_read(&image, nullptr, pixels.data(), 0, nullptr)) {
         png_image_free(&image);
         return false;
     }
+    out.pixels = std::move(pixels);
     out.desc = lv_image_dsc_t{};
     out.desc.header.magic = LV_IMAGE_HEADER_MAGIC;
     out.desc.header.cf = LV_COLOR_FORMAT_ARGB8888;
@@ -36,12 +38,13 @@ bool load_png(const std::filesystem::path& path, ImageAsset& out) {
     out.desc.header.h = image.height;
     out.desc.header.stride = image.width * 4;
     out.desc.data_size = static_cast<uint32_t>(out.pixels.size());
-    out.desc.data = out.pixels.data();
+    out.desc.data = out.pixels.empty() ? nullptr : out.pixels.data();
     out.loaded = true;
     return true;
 }
 
 bool load_png_fit(const std::filesystem::path& path, int w, int h, ImageAsset& out) {
+    out = ImageAsset{};
     ImageAsset src;
     if (w <= 0 || h <= 0 || !load_png(path, src)) return false;
     const int sw = static_cast<int>(src.desc.header.w);
@@ -109,6 +112,7 @@ lv_obj_t* box(lv_obj_t* parent, int x, int y, int w, int h, uint32_t bg) {
     lv_obj_t* obj = lv_obj_create(parent);
     lv_obj_remove_style_all(obj);
     lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_pos(obj, x, y);
     lv_obj_set_size(obj, w, h);
     lv_obj_set_style_bg_color(obj, lv_color_hex(bg), 0);
@@ -167,16 +171,42 @@ lv_obj_t* text(lv_obj_t* parent, const char* value, const lv_font_t* font, uint3
     return label;
 }
 
-// Faint 20px grid across a full screen; add it right after the background.
+namespace {
+void draw_grid_cb(lv_event_t* e) {
+    lv_layer_t* layer = lv_event_get_layer(e);
+    lv_obj_t* obj = lv_event_get_target_obj(e);
+    if (!layer || !obj) return;
+    lv_area_t coords{};
+    lv_obj_get_coords(obj, &coords);
+    lv_draw_rect_dsc_t dsc;
+    lv_draw_rect_dsc_init(&dsc);
+    dsc.bg_color = lv_color_hex(kGridBlue);
+    dsc.bg_opa = LV_OPA_40;
+    const int32_t w = lv_area_get_width(&coords);
+    const int32_t h = lv_area_get_height(&coords);
+    for (int32_t x = 0; x < w; x += 20) {
+        lv_area_t a{};
+        a.x1 = coords.x1 + x;
+        a.y1 = coords.y1;
+        a.x2 = coords.x1 + x;
+        a.y2 = coords.y2;
+        lv_draw_rect(layer, &dsc, &a);
+    }
+    for (int32_t y = 0; y < h; y += 20) {
+        lv_area_t a{};
+        a.x1 = coords.x1;
+        a.y1 = coords.y1 + y;
+        a.x2 = coords.x2;
+        a.y2 = coords.y1 + y;
+        lv_draw_rect(layer, &dsc, &a);
+    }
+}
+} // namespace
+
+// Faint 20px grid across a full screen; drawn after the background and before children.
 void add_grid(lv_obj_t* parent) {
-    for (int x = 0; x < 320; x += 20) {
-        lv_obj_t* line = box(parent, x, 0, 1, 170, kGridBlue);
-        lv_obj_set_style_bg_opa(line, LV_OPA_40, 0);
-    }
-    for (int y = 0; y < 170; y += 20) {
-        lv_obj_t* line = box(parent, 0, y, 320, 1, kGridBlue);
-        lv_obj_set_style_bg_opa(line, LV_OPA_40, 0);
-    }
+    if (!parent) return;
+    lv_obj_add_event_cb(parent, draw_grid_cb, LV_EVENT_DRAW_MAIN_END, nullptr);
 }
 
 // Soft glow: a transparent disc whose box shadow spreads outward.
@@ -269,6 +299,7 @@ size_t count_cols(const std::string& value) {
 } // namespace
 
 std::string clip_cols(const std::string& value, size_t cols) {
+    if (cols == 0) return {};
     if (count_cols(value) <= cols) return value;
     std::string out;
     size_t n = 0;

@@ -10,17 +10,19 @@
 #include "platform/process.h"
 #include "viewmodel/chips/jack_in_chip.h"
 
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
 
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
-#include <filesystem>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <random>
 #include <sstream>
+#include <unordered_set>
 
 namespace viewmodel::chips {
 namespace {
@@ -73,6 +75,7 @@ RetroChip::RetroChip(model::PetConfig config)
 }
 
 RetroChip::~RetroChip() {
+    cancel_download();
     if (player_ > 0) platform::proc::stop(player_, SIGTERM, 1500);
 }
 
@@ -352,24 +355,36 @@ std::string RetroChip::games_url(const std::string& base, int platform_id, int o
 }
 
 void RetroChip::merge_page(std::vector<Game>& games, int offset, std::vector<Game> page) {
-    const size_t at = std::min(games.size(), static_cast<size_t>(std::max(0, offset)));
-    std::vector<int> ids;
+    const size_t raw_offset = static_cast<size_t>(std::max(0, offset));
+    std::unordered_set<int> ids;
+    ids.reserve(page.size());
     // A game is listed once, even if RomM repeats it within a page.
-    page.erase(std::remove_if(page.begin(), page.end(), [&](const Game& g) {
-                   if (std::find(ids.begin(), ids.end(), g.id) != ids.end()) return true;
-                   ids.push_back(g.id);
-                   return false;
-               }), page.end());
-    auto in_page = [&](const Game& g) { return std::find(ids.begin(), ids.end(), g.id) != ids.end(); };
+    page.erase(std::remove_if(page.begin(), page.end(), [&](const Game& g) { return !ids.insert(g.id).second; }),
+               page.end());
+    if (raw_offset >= games.size()) {
+        bool dup_existing = false;
+        for (const auto& g : games) {
+            if (ids.count(g.id)) {
+                dup_existing = true;
+                break;
+            }
+        }
+        if (!dup_existing) {
+            games.reserve(games.size() + page.size());
+            for (auto& g : page) games.push_back(std::move(g));
+            return;
+        }
+    }
+    const size_t at = std::min(games.size(), raw_offset);
     std::vector<Game> out;
     out.reserve(std::max(games.size(), at + page.size()));
     for (size_t i = 0; i < at; ++i) {
-        if (!in_page(games[i])) out.push_back(std::move(games[i]));
+        if (!ids.count(games[i].id)) out.push_back(std::move(games[i]));
     }
     const size_t end = std::min(games.size(), at + page.size());
     for (auto& g : page) out.push_back(std::move(g));
     for (size_t i = end; i < games.size(); ++i) {
-        if (!in_page(games[i])) out.push_back(std::move(games[i]));
+        if (!ids.count(games[i].id)) out.push_back(std::move(games[i]));
     }
     games = std::move(out);
 }
@@ -501,6 +516,7 @@ void RetroChip::load_platforms() {
 void RetroChip::load_games() {
     shown_valid_ = false;
     games_.clear();
+    detail_game_ = Game{};
     selected_ = 0;
     total_ = 0;
     next_offset_ = 0;
@@ -593,7 +609,9 @@ bool RetroChip::clock_trusted(const std::vector<Save>& saves, long long now) {
 }
 
 bool RetroChip::sync_paused(const Game& game) const {
-    return saves_rom_ == game.id && !clock_trusted(saves_, static_cast<long long>(std::time(nullptr)));
+    const long long now = static_cast<long long>(std::time(nullptr));
+    if (now < kClockFloor) return true;
+    return saves_rom_ == game.id && !clock_trusted(saves_, now);
 }
 
 std::string RetroChip::save_text(bool& good) const {
@@ -606,7 +624,8 @@ std::string RetroChip::save_text(bool& good) const {
     if (saves_checking_ && saves_rom_ == g->id) return "checking RomM...";
     if (saves_failed_ && saves_rom_ == g->id) return local ? "on PET (RomM offline)" : "RomM unreachable";
     if (sync_paused(*g)) return "PET clock wrong (paused)";
-    if (fs::exists(conflict_marker(local_save_path(*g)))) return "differs (not uploaded)";
+    std::error_code ec;
+    if (fs::exists(conflict_marker(local_save_path(*g)), ec)) return "differs (not uploaded)";
     const Save* remote = saves_rom_ == g->id ? pick_save(saves_, fs::path(local_save_path(*g)).filename().string()) : nullptr;
     if (remote) {
         good = local == 0 || remote->updated >= local - 2;
@@ -674,18 +693,30 @@ void RetroChip::start(const Game& game) {
     play(game);
 }
 
+void RetroChip::cancel_download() {
+    if (download_cancel_) {
+        download_cancel_->store(true);
+        download_cancel_.reset();
+    }
+}
+
 void RetroChip::pull_save(const Game& game, const Save& save) {
+    cancel_download();
     view_ = View::Downloading;
     play_after_download_ = true;
     downloading_id_ = game.id;
+    downloading_game_ = game;
     status_ = "syncing save from RomM...";
     const size_t gen = ++generation_;
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    download_cancel_ = cancelled;
     results_.run([url = base_ + "/api/saves/" + std::to_string(save.id) + "/content", headers = headers(),
-                  path = local_save_path(game), updated = save.updated, gen]() {
+                  path = local_save_path(game), updated = save.updated, gen, cancelled]() {
         Result result;
         result.generation = gen;
         const auto response = platform::net::http_request("GET", url, "", headers, kApiTimeoutMs, 8 * 1024 * 1024);
         result.what = Result::What::SaveDown;  // on failure the user is asked before playing the PET's save
+        if (cancelled->load()) return result;
         if (!response.ok || response.status != 200) {
             result.text = response.ok ? "HTTP " + std::to_string(response.status) : response.error;
             return result;
@@ -698,7 +729,7 @@ void RetroChip::pull_save(const Game& game, const Save& save) {
         fs::create_directories(fs::path(path).parent_path(), ec);
         // Write beside the save and swap it in, so a failed write never leaves
         // half a save where the good one was.
-        const std::string tmp = path + ".part";
+        const std::string tmp = path + ".part." + std::to_string(gen);
         {
             std::ofstream out(tmp, std::ios::binary);
             out.write(response.body.data(), static_cast<std::streamsize>(response.body.size()));
@@ -709,6 +740,10 @@ void RetroChip::pull_save(const Game& game, const Save& save) {
                 return result;
             }
         }
+        if (cancelled->load()) {
+            fs::remove(tmp, ec);
+            return result;
+        }
         if (fs::exists(path, ec)) fs::copy_file(path, path + ".bak", fs::copy_options::overwrite_existing, ec);
         fs::rename(tmp, path, ec);
         if (ec) {
@@ -717,9 +752,21 @@ void RetroChip::pull_save(const Game& game, const Save& save) {
             return result;
         }
         fs::remove(conflict_marker(path), ec);  // RomM's copy won: nothing left to keep apart
-        // Stamp it with RomM's time so it isn't uploaded straight back.
-        fs::last_write_time(path, fs::file_time_type::clock::now() -
-                                      std::chrono::seconds(std::max(0LL, static_cast<long long>(std::time(nullptr)) - updated)), ec);
+        // Stamp it with RomM's exact Unix time so it isn't uploaded straight back.
+        if (updated > 0) {
+            struct timespec times[2];
+            times[0].tv_sec = static_cast<time_t>(updated);
+            times[0].tv_nsec = 0;
+            times[1].tv_sec = static_cast<time_t>(updated);
+            times[1].tv_nsec = 0;
+            if (::utimensat(AT_FDCWD, path.c_str(), times, 0) != 0) {
+                fs::last_write_time(
+                    path,
+                    fs::file_time_type::clock::now() -
+                        std::chrono::seconds(std::max(0LL, static_cast<long long>(std::time(nullptr)) - updated)),
+                    ec);
+            }
+        }
         return result;
     });
     touch();
@@ -729,12 +776,15 @@ void RetroChip::pull_save(const Game& game, const Save& save) {
 // if RomM has nothing newer than the save the PET started from (on_result).
 void RetroChip::check_then_push(const Game& game) {
     save_status_ = "checking RomM before uploading...";
-    results_.run([url = base_ + "/api/saves?rom_id=" + std::to_string(game.id), headers = headers(), rom = game.id]() {
+    results_.run([url = base_ + "/api/saves?rom_id=" + std::to_string(game.id), headers = headers(), game,
+                  clock_set = config_.clock_set]() {
         Result result;
         result.what = Result::What::Saves;
-        result.rom_id = rom;
+        result.rom_id = game.id;
+        result.game = game;
         result.then_push = true;
         const auto response = platform::net::http_request("GET", url, "", headers, kApiTimeoutMs);
+        if (response.date > 0) platform::clock_sync::offer(clock_set, response.date, true, "RomM");
         if (!response.ok || response.status != 200) {
             result.text = response.ok ? "HTTP " + std::to_string(response.status) : response.error;
             return result;
@@ -747,7 +797,8 @@ void RetroChip::check_then_push(const Game& game) {
 
 void RetroChip::push_save(const Game& game) {
     const std::string path = local_save_path(game);
-    if (fs::exists(conflict_marker(path))) {
+    std::error_code ec;
+    if (fs::exists(conflict_marker(path), ec)) {
         status_ = "save kept on the PET: RomM has a different one";
         touch();
         return;
@@ -757,11 +808,9 @@ void RetroChip::push_save(const Game& game) {
         touch();
         return;
     }
-    std::ifstream in(path, std::ios::binary);
-    std::stringstream bytes;
-    if (in) bytes << in.rdbuf();
+    struct stat st {};
     // Never replace RomM's save with nothing: an unreadable or empty file stays put.
-    if (!in || bytes.str().empty()) return;
+    if (::stat(path.c_str(), &st) != 0 || st.st_size <= 0) return;
     save_status_ = "uploading save...";
     std::random_device rd;
     const std::string boundary = "pet-os" + std::to_string(rd()) + std::to_string(rd());
@@ -769,10 +818,27 @@ void RetroChip::push_save(const Game& game) {
     const std::string url = base_ + "/api/saves?rom_id=" + std::to_string(game.id) + "&emulator=retroarch&overwrite=true";
     auto hdrs = headers();
     hdrs.push_back("Content-Type: multipart/form-data; boundary=" + boundary);
-    results_.run([url, hdrs, body = multipart_body(boundary, "saveFile", name, bytes.str()), rom = game.id]() {
+    results_.run([url, hdrs, path, boundary, name, rom = game.id]() {
         Result result;
         result.what = Result::What::SaveUp;
         result.rom_id = rom;
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
+        if (!in) {
+            result.text = "can't read save";
+            return result;
+        }
+        const auto size = in.tellg();
+        if (size <= 0) {
+            result.text = "empty save";
+            return result;
+        }
+        std::string bytes(static_cast<size_t>(size), '\0');
+        in.seekg(0);
+        if (!in.read(bytes.data(), static_cast<std::streamsize>(bytes.size()))) {
+            result.text = "can't read save";
+            return result;
+        }
+        const std::string body = multipart_body(boundary, "saveFile", name, bytes);
         const auto response = platform::net::http_request("POST", url, body, hdrs, kApiTimeoutMs);
         if (!response.ok || response.status < 200 || response.status >= 300) {
             result.text = response.ok ? "HTTP " + std::to_string(response.status) : response.error;
@@ -793,28 +859,38 @@ void RetroChip::push_save(const Game& game) {
 }
 
 void RetroChip::download(const Game& game, bool then_play) {
+    cancel_download();
     view_ = View::Downloading;
     play_after_download_ = then_play;
     downloading_id_ = game.id;
+    downloading_game_ = game;
     status_ = "downloading " + size_text(game.size) + "...";
     const size_t gen = ++generation_;
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    download_cancel_ = cancelled;
     const std::string url = base_ + "/api/roms/" + std::to_string(game.id) + "/content/" + platform::net::url_encode(game.file);
-    results_.run([url, headers = headers(), path = local_path(game), gen, clock_set = config_.clock_set]() {
+    results_.run([url, headers = headers(), path = local_path(game), gen, clock_set = config_.clock_set, cancelled]() {
         Result result;
         result.generation = gen;
         // Straight to disk: a 64 MB ROM held in memory is most of what a 512 MB PET has free.
         std::error_code ec;
         fs::create_directories(fs::path(path).parent_path(), ec);
-        const std::string tmp = path + ".part";
+        const std::string tmp = path + ".part." + std::to_string(gen);
         const auto response = platform::net::http_download(url, headers, tmp, kDownloadTimeoutMs, kMaxRomBytes);
         if (response.date > 0) platform::clock_sync::offer(clock_set, response.date, true, "RomM");
+        if (cancelled->load()) {
+            fs::remove(tmp, ec);
+            return result;
+        }
         if (!response.ok || response.status != 200) {
+            fs::remove(tmp, ec);
             result.text = response.ok ? "download refused (HTTP " + std::to_string(response.status) + ")"
                                       : "download failed: " + response.error;
             return result;
         }
         fs::rename(tmp, path, ec);
         if (ec) {
+            fs::remove(tmp, ec);
             result.text = "can't save " + path;
             return result;
         }
@@ -838,6 +914,7 @@ void RetroChip::play(const Game& game) {
     fs::create_directories(save_dir, ec);
     launch_save_mtime_ = mtime_of(save_path);
     playing_id_ = game.id;
+    playing_game_ = game;
     auto argv = platform::proc::split_command(config_.retro_player);
     for (auto& arg : argv) {
         arg = replace_all(arg, "{core}", core->second);
@@ -846,6 +923,8 @@ void RetroChip::play(const Game& game) {
     }
     player_ = argv.empty() ? -1 : platform::proc::spawn(argv);
     if (player_ < 0) {
+        playing_game_ = Game{};
+        playing_id_ = 0;
         view_ = View::Error;
         status_ = "Emulator failed to start. Check [retro] player=.";
     } else {
@@ -882,12 +961,26 @@ void RetroChip::play_on_pc(const Game& game) {
     touch();
 }
 
+void RetroChip::upload_save_if_changed() {
+    if (playing_game_.id <= 0) return;
+    const Game played = playing_game_;
+    playing_game_ = Game{};
+    playing_id_ = 0;
+    if (config_.retro_sync_saves && !base_.empty() &&
+        mtime_of(local_save_path(played)) > launch_save_mtime_) {
+        if (launch_saves_known_) push_save(played);
+        else check_then_push(played);
+    }
+}
+
 void RetroChip::stop_game() {
     if (player_ > 0) {
         platform::proc::stop(player_, SIGTERM, 2000);  // RetroArch writes SRAM on SIGTERM
         player_ = -1;
+        upload_save_if_changed();
     }
     if (view_ == View::Playing || view_ == View::Downloading) {
+        cancel_download();
         ++generation_;
         view_ = View::Details;
         touch();
@@ -917,6 +1010,9 @@ size_t RetroChip::list_first(size_t count, size_t selected, size_t rows) {
 }
 
 const RetroChip::Game* RetroChip::game() const {
+    if ((view_ == View::Details || view_ == View::Downloading || view_ == View::Playing) && detail_game_.id > 0) {
+        return &detail_game_;
+    }
     const auto& list = games();
     return selected_ < list.size() ? list[selected_] : nullptr;
 }
@@ -925,23 +1021,39 @@ void RetroChip::on_result(Result result) {
     shown_valid_ = false;  // results can merge into games_ in place
     if (result.what == Result::What::Saves && result.then_push) {
         save_status_.clear();
-        const Game* played = nullptr;
-        for (const auto& g : games_) {
-            if (g.id == result.rom_id) played = &g;
+        Game played = result.game;
+        if (played.id <= 0) {
+            if (playing_game_.id == result.rom_id) {
+                played = playing_game_;
+            } else {
+                for (const auto& g : games_) {
+                    if (g.id == result.rom_id) {
+                        played = g;
+                        break;
+                    }
+                }
+                if (played.id <= 0 && detail_game_.id == result.rom_id) played = detail_game_;
+            }
         }
-        if (!played) return;
+        if (played.id <= 0) return;
         if (!result.text.empty()) {
             status_ = "save kept on the PET: couldn't check RomM";
             touch();
             return;
         }
-        const std::string path = local_save_path(*played);
+        const std::string path = local_save_path(played);
         const Save* remote = pick_save(result.saves, fs::path(path).filename().string());
         if (result.rom_id == saves_rom_) {
             saves_ = result.saves;
             saves_known_ = true;
             saves_failed_ = false;
             saves_checking_ = false;
+        }
+        const long long now = static_cast<long long>(std::time(nullptr));
+        if (!clock_trusted(result.saves, now)) {
+            status_ = "save kept on the PET: its clock is wrong, sync paused";
+            touch();
+            return;
         }
         if (remote && remote->updated > launch_save_mtime_ + 2) {
             // RomM's save is newer than the one this play started from: keep both.
@@ -950,7 +1062,7 @@ void RetroChip::on_result(Result result) {
             touch();
             return;
         }
-        push_save(*played);
+        push_save(played);
         return;
     }
     if (result.what == Result::What::Saves) {
@@ -1001,6 +1113,8 @@ void RetroChip::on_result(Result result) {
             touch();
             return;
         }
+        const auto& prev_list = games();
+        const int prev_selected_id = selected_ < prev_list.size() ? prev_list[selected_]->id : 0;
         if (result.total >= 0) total_ = result.total;
         const int got = static_cast<int>(result.games.size());
         merge_page(games_, result.offset, std::move(result.games));
@@ -1014,7 +1128,21 @@ void RetroChip::on_result(Result result) {
         if (result.offset < static_cast<int>(kCacheGames)) {
             write_file_atomic(cache_path(current_tab()), cache_json(total_, games_, kCacheGames));
         }
-        if (selected_ >= games().size()) selected_ = games().empty() ? 0 : games().size() - 1;
+        shown_valid_ = false;
+        const auto& list = games();
+        if (prev_selected_id > 0) {
+            bool found = false;
+            for (size_t i = 0; i < list.size(); ++i) {
+                if (list[i]->id == prev_selected_id) {
+                    selected_ = i;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found && selected_ >= list.size()) selected_ = list.empty() ? 0 : list.size() - 1;
+        } else if (selected_ >= list.size()) {
+            selected_ = list.empty() ? 0 : list.size() - 1;
+        }
         if (view_ == View::Loading) {
             view_ = View::Library;
             status_.clear();
@@ -1053,6 +1181,10 @@ void RetroChip::on_result(Result result) {
             break;
         }
         status_ = "save synced from RomM";
+        if (downloading_game_.id == downloading_id_ && downloading_game_.id > 0) {
+            play(downloading_game_);
+            return;
+        }
         for (const auto& candidate : games_) {
             if (candidate.id == downloading_id_) {
                 play(candidate);
@@ -1109,15 +1241,20 @@ void RetroChip::on_result(Result result) {
     case Result::What::Games:
         break;  // handled above (own generation)
     case Result::What::Download: {
-        const Game* g = nullptr;
-        for (const auto& candidate : games_) {
-            if (candidate.id == downloading_id_) g = &candidate;
+        Game downloaded_game = downloading_game_;
+        if (downloaded_game.id != downloading_id_ || downloaded_game.id <= 0) {
+            for (const auto& candidate : games_) {
+                if (candidate.id == downloading_id_) {
+                    downloaded_game = candidate;
+                    break;
+                }
+            }
         }
         status_ = "saved on the PET";
         view_ = View::Details;
         details_play_ = true;
-        if (g && play_after_download_) {
-            start(*g);
+        if (downloaded_game.id > 0 && play_after_download_) {
+            start(downloaded_game);
             return;
         }
         break;
@@ -1187,17 +1324,21 @@ bool RetroChip::handle_key(Key key) {
             search_.clear();
             load_games();
         }
-        if (key == Key::Enter && game()) {
-            view_ = View::Details;
-            details_play_ = true;
-            status_.clear();
-            fetch_saves(*game());
+        if (key == Key::Enter) {
+            if (const Game* g = game()) {
+                detail_game_ = *g;
+                view_ = View::Details;
+                details_play_ = true;
+                status_.clear();
+                fetch_saves(detail_game_);
+            }
         }
         break;
     }
     case View::Details:
         if (key == Key::Escape) {
             view_ = View::Library;
+            detail_game_ = Game{};
             start_pending_rom_ = 0;
         }
         if ((key == Key::Left || key == Key::Right) && game() && !downloaded(*game())) details_play_ = !details_play_;
@@ -1217,6 +1358,7 @@ bool RetroChip::handle_key(Key key) {
         break;
     case View::Downloading:
         if (key == Key::Escape) {
+            cancel_download();
             ++generation_;
             view_ = View::Details;
             status_ = "download cancelled";
@@ -1271,21 +1413,15 @@ void RetroChip::tick(uint32_t elapsed_ms) {
         if (!platform::proc::alive(player_, &status)) {
             player_ = -1;
             if (play_ms_ < kQuickExitMs && status != 0) {
+                playing_game_ = Game{};
+                playing_id_ = 0;
                 view_ = View::Error;
                 status_ = "Emulator quit at once (code " + std::to_string(status) +
                           "). Is RetroArch and the core installed? See [retro].";
             } else {
                 view_ = View::Details;
                 status_.clear();
-                const Game* played = nullptr;
-                for (const auto& g : games_) {
-                    if (g.id == playing_id_) played = &g;
-                }
-                if (played && config_.retro_sync_saves && !base_.empty() &&
-                    mtime_of(local_save_path(*played)) > launch_save_mtime_) {
-                    if (launch_saves_known_) push_save(*played);
-                    else check_then_push(*played);
-                }
+                upload_save_if_changed();
             }
             touch();
         }

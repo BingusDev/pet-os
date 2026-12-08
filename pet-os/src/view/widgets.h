@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Shared drawing helpers and palette for PET-os screens (Home, folder, chip views).
@@ -45,6 +46,27 @@ struct ImageAsset {
     lv_image_dsc_t desc{};
     std::vector<uint8_t> pixels;
     bool loaded{false};
+
+    ImageAsset() = default;
+    ImageAsset(const ImageAsset&) = delete;
+    ImageAsset& operator=(const ImageAsset&) = delete;
+    ImageAsset(ImageAsset&& other) noexcept
+        : desc(other.desc), pixels(std::move(other.pixels)), loaded(other.loaded) {
+        desc.data = pixels.empty() ? nullptr : pixels.data();
+        other.desc = lv_image_dsc_t{};
+        other.loaded = false;
+    }
+    ImageAsset& operator=(ImageAsset&& other) noexcept {
+        if (this != &other) {
+            desc = other.desc;
+            pixels = std::move(other.pixels);
+            loaded = other.loaded;
+            desc.data = pixels.empty() ? nullptr : pixels.data();
+            other.desc = lv_image_dsc_t{};
+            other.loaded = false;
+        }
+        return *this;
+    }
 };
 
 // Per-chip screen colours, taken from mockups/{comms,media,tools}.html.

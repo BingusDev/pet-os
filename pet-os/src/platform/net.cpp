@@ -4,9 +4,11 @@
 
 #include "net.h"
 #include "platform/clock_sync.h"
+#include "platform/jack_link.h"
 
 #include "process.h"
 
+#include <atomic>
 #include <fstream>
 #include <filesystem>
 #include <vector>
@@ -44,6 +46,36 @@ int elapsed_ms(Clock::time_point since) {
 int remaining_ms(Clock::time_point deadline) {
     const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
     return left > 0 ? static_cast<int>(left) : 0;
+}
+
+int poll_until(pollfd& pfd, Clock::time_point deadline) {
+    for (;;) {
+        const int left = remaining_ms(deadline);
+        const int rc = poll(&pfd, 1, left);
+        if (rc < 0 && errno == EINTR) {
+            if (remaining_ms(deadline) <= 0) return 0;
+            continue;
+        }
+        return rc;
+    }
+}
+
+bool write_all_fd(int fd, const char* data, size_t size) {
+    size_t off = 0;
+    while (off < size) {
+        const ssize_t n = ::write(fd, data + off, size - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool has_crlf(const std::string& s) {
+    return s.find_first_of("\r\n") != std::string::npos;
 }
 
 struct AddrList {
@@ -92,9 +124,9 @@ int connect_with_deadline(const addrinfo* addr, Clock::time_point deadline, std:
     }
     if (rc != 0) {
         pollfd pfd{fd, POLLOUT, 0};
-        rc = poll(&pfd, 1, remaining_ms(deadline));
+        rc = poll_until(pfd, deadline);
         if (rc <= 0) {
-            error = "timeout";
+            error = rc < 0 ? std::strerror(errno) : "timeout";
             close(fd);
             return -1;
         }
@@ -115,8 +147,9 @@ bool send_all(int fd, const std::string& data, Clock::time_point deadline, std::
     size_t sent = 0;
     while (sent < data.size()) {
         pollfd pfd{fd, POLLOUT, 0};
-        if (poll(&pfd, 1, remaining_ms(deadline)) <= 0) {
-            error = "send timeout";
+        const int prc = poll_until(pfd, deadline);
+        if (prc <= 0) {
+            error = prc < 0 ? std::strerror(errno) : "send timeout";
             return false;
         }
         const ssize_t n = send(fd, data.data() + sent, data.size() - sent,
@@ -127,10 +160,10 @@ bool send_all(int fd, const std::string& data, Clock::time_point deadline, std::
 #endif
         );
         if (n <= 0) {
-            if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
                 continue;
             }
-            error = std::strerror(errno);
+            error = n < 0 ? std::strerror(errno) : "connection closed";
             return false;
         }
         sent += static_cast<size_t>(n);
@@ -143,18 +176,38 @@ bool parse_url(const std::string& url, std::string& host, int& port, std::string
     if (url.rfind(scheme, 0) != 0) {
         return false;
     }
-    std::string rest = url.substr(scheme.size());
-    const size_t slash = rest.find('/');
-    path = slash == std::string::npos ? "" : rest.substr(slash);
-    std::string authority = slash == std::string::npos ? rest : rest.substr(0, slash);
+    const std::string rest = url.substr(scheme.size());
+    const size_t sep = rest.find_first_of("/?");
+    std::string authority;
+    if (sep == std::string::npos) {
+        authority = rest;
+        path = "/";
+    } else if (rest[sep] == '?') {
+        authority = rest.substr(0, sep);
+        path = "/" + rest.substr(sep);
+    } else {
+        authority = rest.substr(0, sep);
+        path = rest.substr(sep);
+    }
     port = 80;
     const size_t colon = authority.rfind(':');
     if (colon != std::string::npos) {
-        port = std::atoi(authority.c_str() + colon + 1);
+        const std::string port_str = authority.substr(colon + 1);
+        if (port_str.empty()) return false;
+        for (const char c : port_str) {
+            if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+        }
+        char* end = nullptr;
+        errno = 0;
+        const unsigned long parsed = std::strtoul(port_str.c_str(), &end, 10);
+        if (errno != 0 || !end || *end != '\0' || parsed < 1 || parsed > 65535) return false;
+        port = static_cast<int>(parsed);
         authority = authority.substr(0, colon);
     }
     host = authority;
-    return !host.empty() && port > 0;
+    if (host.empty() || host.find_first_of(" \t\r\n") != std::string::npos) return false;
+    if (has_crlf(path)) return false;
+    return true;
 }
 
 std::string decode_chunked_impl(const std::string& body) {
@@ -229,8 +282,7 @@ HttpResponse https_via_curl(const std::string& method, const std::string& url, c
     bool body_file = false;
     if (!body.empty()) {
         const int body_fd = mkstemp(body_path);
-        body_file = body_fd >= 0 &&
-                    write(body_fd, body.data(), body.size()) == static_cast<ssize_t>(body.size());
+        body_file = body_fd >= 0 && write_all_fd(body_fd, body.data(), body.size());
         if (body_fd >= 0) close(body_fd);
         if (!body_file) {
             if (body_fd >= 0) unlink(body_path);
@@ -242,6 +294,11 @@ HttpResponse https_via_curl(const std::string& method, const std::string& url, c
     }
     std::string config = "url = " + curl_quote(url) + "\nrequest = " + curl_quote(method) + "\n";
     for (const auto& header : headers) config += "header = " + curl_quote(header) + "\n";
+    const std::string proxy = platform::jack::proxy_url();
+    if (!proxy.empty()) {
+        config += "proxy = " + curl_quote(proxy) + "\n";
+        config += "noproxy = \"127.0.0.1,localhost,10.55.0.1,.ts.net,100.64.0.0/10,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16\"\n";
+    }
     config += "compressed\n";  // RomM's JSON lists gzip ~2x smaller over slow links
     config += "globoff\n";     // [ ] { } in a URL (ROM file names) are literal, not curl ranges
     if (body_file) config += "data-binary = " + curl_quote(std::string("@") + body_path) + "\n";
@@ -249,9 +306,9 @@ HttpResponse https_via_curl(const std::string& method, const std::string& url, c
     if (!output.empty()) {
         config += "output = " + curl_quote(output) + "\nmax-filesize = " + std::to_string(max_reply) + "\n";
     }
-    const ssize_t written = write(fd, config.data(), config.size());
+    const bool config_ok = write_all_fd(fd, config.data(), config.size());
     close(fd);
-    if (written != static_cast<ssize_t>(config.size())) {
+    if (!config_ok) {
         unlink(path);
         if (body_file) unlink(body_path);
         response.error = "temp write";
@@ -306,13 +363,16 @@ int parse_http_status(const std::string& raw) {
 
 HttpResponse http_download(const std::string& url, const std::vector<std::string>& headers, const std::string& path,
                            int timeout_ms, size_t max_bytes) {
-    HttpResponse response = https_via_curl("GET", url, "", headers, timeout_ms, max_bytes, path);
+    static std::atomic<unsigned long long> tmp_seq{0};
+    const std::string tmp_path = path + ".tmp." + std::to_string(::getpid()) + "." +
+                                 std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed));
+    HttpResponse response = https_via_curl("GET", url, "", headers, timeout_ms, max_bytes, tmp_path);
     std::error_code ec;
     if (!response.ok && response.error == "curl missing" && url.rfind("http://", 0) == 0) {
         // No curl on this system: the in-process client, which holds the file in memory once.
         response = http_request("GET", url, "", headers, timeout_ms, max_bytes);
         if (response.ok && response.status == 200) {
-            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
             out.write(response.body.data(), static_cast<std::streamsize>(response.body.size()));
             out.flush();
             if (!out) {
@@ -324,28 +384,50 @@ HttpResponse http_download(const std::string& url, const std::vector<std::string
     }
     // curl's max-filesize only stops a reply that says how long it is: check what arrived.
     if (response.ok && response.status == 200) {
-        const auto size = std::filesystem::file_size(path, ec);
+        const auto size = std::filesystem::file_size(tmp_path, ec);
         if (ec || size > max_bytes) {
             response.ok = false;
             response.error = ec ? "nothing was saved" : "reply too large";
+        } else {
+            std::filesystem::rename(tmp_path, path, ec);
+            if (ec) {
+                response.ok = false;
+                response.error = "can't save " + path;
+            }
         }
     }
-    if (!response.ok || response.status != 200) std::filesystem::remove(path, ec);
+    if (!response.ok || response.status != 200) {
+        std::filesystem::remove(tmp_path, ec);
+        std::filesystem::remove(path, ec);
+    }
     return response;
 }
 
 HttpResponse http_request(const std::string& method, const std::string& url, const std::string& body,
                           const std::vector<std::string>& headers, int timeout_ms, size_t max_reply) {
+    HttpResponse response;
+    if (method.empty() || method.find_first_of(" \t\r\n") != std::string::npos || has_crlf(url)) {
+        response.error = "bad request";
+        return response;
+    }
+    for (const auto& header : headers) {
+        if (has_crlf(header)) {
+            response.error = "bad header";
+            return response;
+        }
+    }
     if (url.rfind("https://", 0) == 0) {
         return https_via_curl(method, url, body, headers, timeout_ms, max_reply);
     }
-    HttpResponse response;
     std::string host;
     std::string path;
     int port = 0;
     if (!parse_url(url, host, port, path)) {
         response.error = "bad url (http:// only)";
         return response;
+    }
+    if (platform::jack::proxy_active() && host != "127.0.0.1" && host != "localhost" && host != "10.55.0.1") {
+        return https_via_curl(method, url, body, headers, timeout_ms, max_reply);
     }
     if (path.empty()) {
         path = "/";
@@ -384,17 +466,22 @@ HttpResponse http_request(const std::string& method, const std::string& url, con
     char buffer[4096];
     while (true) {
         pollfd pfd{fd, POLLIN, 0};
-        const int rc = poll(&pfd, 1, remaining_ms(deadline));
+        const int rc = poll_until(pfd, deadline);
         if (rc <= 0) {
-            response.error = "reply timeout";
+            response.error = rc < 0 ? std::strerror(errno) : "reply timeout";
             close(fd);
             return response;
         }
         const ssize_t n = recv(fd, buffer, sizeof(buffer), 0);
-        if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
-            continue;
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                continue;
+            }
+            response.error = std::strerror(errno);
+            close(fd);
+            return response;
         }
-        if (n <= 0) {
+        if (n == 0) {
             break;
         }
         raw.append(buffer, static_cast<size_t>(n));
@@ -475,17 +562,28 @@ ProbeResult probe_ps5(const std::string& address, int timeout_ms) {
         result.detail = std::strerror(errno);
         return result;
     }
+    const auto* target_addr = reinterpret_cast<const sockaddr_in*>(addrs.head->ai_addr);
     static const char kSearch[] = "SRCH * HTTP/1.1\ndevice-discovery-protocol-version:00030010\n";
     std::string reply;
     // UDP can drop; resend a few times within the timeout.
     for (int attempt = 0; attempt < 3 && reply.empty() && remaining_ms(deadline) > 0; ++attempt) {
         sendto(fd, kSearch, sizeof(kSearch) - 1, 0, addrs.head->ai_addr, addrs.head->ai_addrlen);
-        pollfd pfd{fd, POLLIN, 0};
-        const int wait = std::min(remaining_ms(deadline), timeout_ms / 3 + 1);
-        if (poll(&pfd, 1, wait) > 0) {
+        const auto attempt_deadline =
+            std::min(deadline, Clock::now() + std::chrono::milliseconds(timeout_ms / 3 + 1));
+        while (reply.empty()) {
+            pollfd pfd{fd, POLLIN, 0};
+            if (poll_until(pfd, attempt_deadline) <= 0) break;
             char buffer[1024];
-            const ssize_t n = recv(fd, buffer, sizeof(buffer) - 1, 0);
-            if (n > 0) {
+            sockaddr_in sender{};
+            socklen_t sender_len = sizeof(sender);
+            const ssize_t n = recvfrom(fd, buffer, sizeof(buffer) - 1, MSG_DONTWAIT,
+                                       reinterpret_cast<sockaddr*>(&sender), &sender_len);
+            if (n < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                break;
+            }
+            if (n > 0 && sender.sin_family == AF_INET &&
+                sender.sin_addr.s_addr == target_addr->sin_addr.s_addr) {
                 reply.assign(buffer, static_cast<size_t>(n));
             }
         }
@@ -496,7 +594,9 @@ ProbeResult probe_ps5(const std::string& address, int timeout_ms) {
         return result;
     }
     result.latency_ms = elapsed_ms(start);
-    if (reply.find(" 620") != std::string::npos) {
+    const size_t first_eol = reply.find_first_of("\r\n");
+    const std::string status_line = reply.substr(0, first_eol);
+    if (status_line.find(" 620") != std::string::npos) {
         result.state = ProbeState::Rest;
         result.detail = "rest mode (standby)";
     } else {
@@ -505,7 +605,7 @@ ProbeResult probe_ps5(const std::string& address, int timeout_ms) {
     }
     const size_t name = reply.find("host-name:");
     if (name != std::string::npos) {
-        const size_t eol = reply.find('\n', name);
+        const size_t eol = reply.find_first_of("\r\n", name);
         result.detail += ", " + reply.substr(name + 10, eol == std::string::npos ? std::string::npos : eol - name - 10);
     }
     return result;

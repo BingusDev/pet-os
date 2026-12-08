@@ -22,6 +22,10 @@ constexpr int kMaxCores = 4;
 
 PowerManager::PowerManager(std::string sysroot) : root_(std::move(sysroot)) {}
 
+PowerManager::~PowerManager() {
+    stop_wifi_worker();
+}
+
 std::string PowerManager::read(const std::string& path) const {
     std::ifstream in(root_ + path);
     std::string value;
@@ -74,8 +78,12 @@ void PowerManager::set_slow_cpu(bool slow) {
     const std::string policy = std::string(kCpuDir) + "/cpufreq/policy0/";
     const std::string min_freq = read(policy + "cpuinfo_min_freq");
     if (min_freq.empty()) return;
-    if (normal_max_freq_.empty()) normal_max_freq_ = read(policy + "scaling_max_freq");
-    if (normal_max_freq_.empty()) normal_max_freq_ = read(policy + "cpuinfo_max_freq");
+    if (normal_max_freq_.empty()) {
+        // Prefer cpuinfo_max_freq so a crash while napping never locks normal_max_freq_ to min_freq.
+        normal_max_freq_ = read(policy + "cpuinfo_max_freq");
+        if (normal_max_freq_.empty()) normal_max_freq_ = read(policy + "scaling_max_freq");
+    }
+    if (normal_max_freq_.empty()) return;
     write(policy + "scaling_max_freq", slow ? min_freq : normal_max_freq_);
 }
 
@@ -96,15 +104,48 @@ std::string PowerManager::wifi_interface() const {
     return found;
 }
 
-void PowerManager::set_wifi_power_save(bool on) {
-    const std::string iface = wifi_interface();
-    if (iface.empty() || !root_.empty()) return;  // no Wi-Fi, or a test tree
-    // `iw` forks and waits; keep it off the UI thread.
-    std::thread([iface, on]() {
+void PowerManager::wifi_worker_loop() {
+    for (;;) {
+        std::string iface;
+        bool on = false;
+        {
+            std::unique_lock<std::mutex> lock(wifi_mutex_);
+            wifi_cv_.wait(lock, [this]() { return wifi_stop_ || wifi_has_pending_; });
+            if (!wifi_has_pending_ && wifi_stop_) return;
+            iface = wifi_iface_;
+            on = wifi_want_on_;
+            wifi_has_pending_ = false;
+        }
         std::string out;
         const int rc = proc::run_capture({"iw", "dev", iface, "set", "power_save", on ? "on" : "off"}, out, 3000);
         if (rc != 0) LOG_WARN("power: iw power_save {} on {} failed ({}): {}", on ? "on" : "off", iface, rc, out);
-    }).detach();
+    }
+}
+
+void PowerManager::stop_wifi_worker() {
+    {
+        std::lock_guard<std::mutex> lock(wifi_mutex_);
+        wifi_stop_ = true;
+    }
+    wifi_cv_.notify_all();
+    if (wifi_thread_.joinable()) wifi_thread_.join();
+}
+
+void PowerManager::set_wifi_power_save(bool on) {
+    const std::string iface = wifi_interface();
+    if (iface.empty() || !root_.empty()) return;  // no Wi-Fi, or a test tree
+    // `iw` forks and waits; serialize on a single worker thread off the UI thread.
+    {
+        std::lock_guard<std::mutex> lock(wifi_mutex_);
+        wifi_iface_ = iface;
+        wifi_want_on_ = on;
+        wifi_has_pending_ = true;
+        if (!wifi_thread_.joinable()) {
+            wifi_stop_ = false;
+            wifi_thread_ = std::thread([this]() { wifi_worker_loop(); });
+        }
+    }
+    wifi_cv_.notify_one();
 }
 
 void PowerManager::apply(const model::PowerProfile& profile) {
@@ -122,10 +163,14 @@ void PowerManager::apply(const model::PowerProfile& profile) {
 }
 
 void PowerManager::restore() {
-    if (!applied_) return;
+    if (!applied_) {
+        stop_wifi_worker();
+        return;
+    }
     set_cores(kMaxCores);
     set_slow_cpu(false);
     set_wifi_power_save(false);
+    stop_wifi_worker();
     applied_ = false;
 }
 

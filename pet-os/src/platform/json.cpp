@@ -5,11 +5,15 @@
 #include "json.h"
 
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 
 namespace platform::json {
 
 namespace {
+constexpr double kMinDoubleLLong = -9223372036854775808.0;
+constexpr double kMaxDoubleLLong = 9223372036854774784.0;
+
 const Value& null_value() {
     static const Value kNull;
     return kNull;
@@ -94,11 +98,14 @@ private:
             case 'u': {
                 uint32_t cp = 0;
                 if (!parse_hex4(cp)) return false;
-                if (cp >= 0xD800 && cp <= 0xDBFF && s_.compare(pos_, 2, "\\u") == 0) {
+                if (cp >= 0xD800 && cp <= 0xDBFF) {
+                    if (s_.compare(pos_, 2, "\\u") != 0) return false;
                     pos_ += 2;
                     uint32_t low = 0;
-                    if (!parse_hex4(low)) return false;
+                    if (!parse_hex4(low) || low < 0xDC00 || low > 0xDFFF) return false;
                     cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                    return false;
                 }
                 append_utf8(out, cp);
                 break;
@@ -184,10 +191,31 @@ private:
         if (literal("null")) {
             return true;
         }
+        size_t p = pos_;
+        if (p < s_.size() && s_[p] == '-') ++p;
+        if (p >= s_.size() || !std::isdigit(static_cast<unsigned char>(s_[p]))) return false;
+        if (s_[p] == '0') {
+            ++p;
+            if (p < s_.size() && std::isdigit(static_cast<unsigned char>(s_[p]))) return false;
+        } else {
+            while (p < s_.size() && std::isdigit(static_cast<unsigned char>(s_[p]))) ++p;
+        }
+        if (p < s_.size() && s_[p] == '.') {
+            ++p;
+            if (p >= s_.size() || !std::isdigit(static_cast<unsigned char>(s_[p]))) return false;
+            while (p < s_.size() && std::isdigit(static_cast<unsigned char>(s_[p]))) ++p;
+        }
+        if (p < s_.size() && (s_[p] == 'e' || s_[p] == 'E')) {
+            ++p;
+            if (p < s_.size() && (s_[p] == '+' || s_[p] == '-')) ++p;
+            if (p >= s_.size() || !std::isdigit(static_cast<unsigned char>(s_[p]))) return false;
+            while (p < s_.size() && std::isdigit(static_cast<unsigned char>(s_[p]))) ++p;
+        }
+        const std::string token = s_.substr(pos_, p - pos_);
         char* end = nullptr;
-        const double number = std::strtod(s_.c_str() + pos_, &end);
-        if (end == s_.c_str() + pos_) return false;
-        pos_ = static_cast<size_t>(end - s_.c_str());
+        const double number = std::strtod(token.c_str(), &end);
+        if (!end || end != token.c_str() + token.size() || !std::isfinite(number)) return false;
+        pos_ = p;
         out.type_ = Value::Type::Number;
         out.number_ = number;
         return true;
@@ -214,8 +242,11 @@ size_t Value::size() const {
 std::string Value::str(const std::string& fallback) const {
     if (type_ == Type::String) return string_;
     if (type_ == Type::Number) {
-        const long long whole = static_cast<long long>(number_);
-        return static_cast<double>(whole) == number_ ? std::to_string(whole) : std::to_string(number_);
+        if (std::isfinite(number_) && number_ >= kMinDoubleLLong && number_ <= kMaxDoubleLLong) {
+            const long long whole = static_cast<long long>(number_);
+            if (static_cast<double>(whole) == number_) return std::to_string(whole);
+        }
+        return std::to_string(number_);
     }
     return fallback;
 }
@@ -225,7 +256,11 @@ double Value::num(double fallback) const {
 }
 
 long long Value::integer(long long fallback) const {
-    return type_ == Type::Number ? static_cast<long long>(number_) : fallback;
+    if (type_ != Type::Number || !std::isfinite(number_) ||
+        number_ < kMinDoubleLLong || number_ > kMaxDoubleLLong) {
+        return fallback;
+    }
+    return static_cast<long long>(number_);
 }
 
 bool Value::boolean(bool fallback) const {

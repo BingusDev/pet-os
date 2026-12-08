@@ -4,6 +4,7 @@
 
 #include "viewmodel/chips/ir_codec.h"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -11,9 +12,20 @@
 namespace viewmodel::chips::ir {
 namespace {
 
+constexpr int kMaxDurationUs = 1000000;
+
 bool near(int value, int target, int tolerance_pct = 30) {
     const int tol = target * tolerance_pct / 100;
     return value >= target - tol && value <= target + tol;
+}
+
+int parse_duration(const char* s) {
+    if (!s || *s == '\0') return 0;
+    errno = 0;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0' || v <= 0) return 0;
+    return v > kMaxDurationUs ? kMaxDurationUs : static_cast<int>(v);
 }
 
 } // namespace
@@ -24,17 +36,22 @@ Raw parse_ir_ctl(const std::string& text) {
     std::string token;
     bool expect_pulse = true;
     while (in >> token) {
-        if (token == "timeout" || token[0] == '#') break;
+        if (token == "timeout") break;
+        if (token[0] == '#') {
+            std::string skip;
+            std::getline(in, skip);
+            continue;
+        }
         int value = 0;
         bool pulse = false;
         if (token == "pulse" || token == "space") {
             std::string number;
             if (!(in >> number)) break;
             pulse = token == "pulse";
-            value = std::atoi(number.c_str());
+            value = parse_duration(number.c_str());
         } else if (token[0] == '+' || token[0] == '-') {
             pulse = token[0] == '+';
-            value = std::atoi(token.c_str() + 1);
+            value = parse_duration(token.c_str() + 1);
         } else {
             continue;
         }
@@ -42,7 +59,10 @@ Raw parse_ir_ctl(const std::string& text) {
         if (raw.empty() && !pulse) continue;  // leading space
         if (pulse != expect_pulse) {
             // Two of the same kind in a row: merge them.
-            if (!raw.empty()) raw.back() += value;
+            if (!raw.empty()) {
+                const long long merged = static_cast<long long>(raw.back()) + value;
+                raw.back() = merged > kMaxDurationUs ? kMaxDurationUs : static_cast<int>(merged);
+            }
             continue;
         }
         raw.push_back(value);

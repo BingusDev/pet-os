@@ -77,6 +77,7 @@ public:
     static void trace(fmt::format_string<Args...> fmt_str,
                       Args&&... args)
     {
+        if (!should_log(LogLevel::TRACE)) return;
         log(LogLevel::TRACE,
             fmt::format(fmt_str,
                         std::forward<Args>(args)...));
@@ -86,6 +87,7 @@ public:
     static void debug(fmt::format_string<Args...> fmt_str,
                       Args&&... args)
     {
+        if (!should_log(LogLevel::DEBUG)) return;
         log(LogLevel::DEBUG,
             fmt::format(fmt_str,
                         std::forward<Args>(args)...));
@@ -95,6 +97,7 @@ public:
     static void info(fmt::format_string<Args...> fmt_str,
                      Args&&... args)
     {
+        if (!should_log(LogLevel::INFO)) return;
         log(LogLevel::INFO,
             fmt::format(fmt_str,
                         std::forward<Args>(args)...));
@@ -104,6 +107,7 @@ public:
     static void warn(fmt::format_string<Args...> fmt_str,
                      Args&&... args)
     {
+        if (!should_log(LogLevel::WARN)) return;
         log(LogLevel::WARN,
             fmt::format(fmt_str,
                         std::forward<Args>(args)...));
@@ -113,6 +117,7 @@ public:
     static void error(fmt::format_string<Args...> fmt_str,
                       Args&&... args)
     {
+        if (!should_log(LogLevel::ERROR)) return;
         log(LogLevel::ERROR,
             fmt::format(fmt_str,
                         std::forward<Args>(args)...));
@@ -122,6 +127,7 @@ public:
     static void fatal(fmt::format_string<Args...> fmt_str,
                       Args&&... args)
     {
+        if (!should_log(LogLevel::FATAL)) return;
         log(LogLevel::FATAL,
             fmt::format(fmt_str,
                         std::forward<Args>(args)...));
@@ -133,6 +139,7 @@ public:
                          fmt::format_string<Args...> fmt_str,
                          Args&&... args)
     {
+        if (!should_log(LogLevel::TRACE)) return;
         log(LogLevel::TRACE,
             fmt::format(fmt_str,
                         std::forward<Args>(args)...),
@@ -146,6 +153,7 @@ public:
                          fmt::format_string<Args...> fmt_str,
                          Args&&... args)
     {
+        if (!should_log(LogLevel::DEBUG)) return;
         log(LogLevel::DEBUG,
             fmt::format(fmt_str,
                         std::forward<Args>(args)...),
@@ -159,6 +167,7 @@ public:
                         fmt::format_string<Args...> fmt_str,
                         Args&&... args)
     {
+        if (!should_log(LogLevel::INFO)) return;
         log(LogLevel::INFO,
             fmt::format(fmt_str,
                         std::forward<Args>(args)...),
@@ -172,6 +181,7 @@ public:
                         fmt::format_string<Args...> fmt_str,
                         Args&&... args)
     {
+        if (!should_log(LogLevel::WARN)) return;
         log(LogLevel::WARN,
             fmt::format(fmt_str,
                         std::forward<Args>(args)...),
@@ -185,6 +195,7 @@ public:
                          fmt::format_string<Args...> fmt_str,
                          Args&&... args)
     {
+        if (!should_log(LogLevel::ERROR)) return;
         log(LogLevel::ERROR,
             fmt::format(fmt_str,
                         std::forward<Args>(args)...),
@@ -198,6 +209,7 @@ public:
                          fmt::format_string<Args...> fmt_str,
                          Args&&... args)
     {
+        if (!should_log(LogLevel::FATAL)) return;
         log(LogLevel::FATAL,
             fmt::format(fmt_str,
                         std::forward<Args>(args)...),

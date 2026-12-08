@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace viewmodel::chips {
@@ -48,6 +49,7 @@ public:
         std::string note;
         std::string probe_host;
         int port{22};
+        int ssh_port{0};      // explicit bookmark port (1..65535), 0 = ssh default / ssh_config
         Reach reach{Reach::Unknown};
         int latency_ms{-1};
     };
@@ -130,7 +132,8 @@ private:
     std::string ask_command_;
     std::string ask_error_;
     uint32_t wait_ms_{0};
-    Mailbox<BridgeReply> asks_;
+    size_t ask_generation_{0};
+    Mailbox<std::pair<size_t, BridgeReply>> asks_;
 };
 
 // Host entries from an ssh_config file (aliases without wildcards), first alias as label.

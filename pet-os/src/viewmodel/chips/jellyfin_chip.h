@@ -10,6 +10,8 @@
 
 #include <sys/types.h>
 
+#include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -79,7 +81,7 @@ public:
     Kind kind() const { return kind_; }
     const std::string& status() const { return status_; }
     // Library (already filtered by the search text).
-    std::vector<const Item*> library() const;
+    const std::vector<const Item*>& library() const;
     size_t library_total() const { return library_.size(); }
     size_t selected() const { return selected_; }
     bool searching() const { return searching_; }
@@ -127,6 +129,7 @@ private:
     void choose(const Item& item);
     void start_playback(long long start_ticks);
     void stop_playback();
+    void sync_position_to_lists();
     void start_pc_playback(long long start_ticks);
     void finish_pc_playback();
     void revoke_pc_key();
@@ -153,6 +156,8 @@ private:
     Kind kind_{Kind::Shows};
     std::string status_;
     std::vector<Item> library_;
+    mutable std::vector<const Item*> filtered_library_;
+    mutable bool library_dirty_{true};
     size_t selected_{0};
     bool searching_{false};
     std::string search_;
@@ -172,6 +177,7 @@ private:
     long long position_ticks_{0};
     bool paused_{false};
     pid_t player_{-1};
+    std::string temp_dir_;
     std::string ipc_path_;
     std::string mpv_conf_path_;
     bool ipc_{false};
@@ -184,6 +190,7 @@ private:
     bool pc_key_login_{false};
     bool pc_playing_{false};
     bool pc_direct_{false};
+    std::shared_ptr<std::atomic<bool>> alive_{std::make_shared<std::atomic<bool>>(true)};
 
     Mailbox<Result> results_;
 };

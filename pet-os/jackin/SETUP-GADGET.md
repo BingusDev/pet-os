@@ -20,8 +20,10 @@ PET's `/boot/firmware/config.txt`:
 dtoverlay=dwc2,dr_mode=peripheral
 ```
 
-Do not edit `config.txt` from a script without reading it first. `bin/pet-setup.sh` does
-not write this line; it has to be added by hand (or by a reviewed change to pet-setup).
+`bin/pet-setup.sh` leaves `config.txt` untouched by default. Pass `--usb-otg` to have it
+back up `config.txt` (to `config.txt.pet-os-bak`) and append the `[all]` +
+`dtoverlay=dwc2,dr_mode=peripheral` lines automatically, or add them by hand after
+reading `config.txt` first. Reboot to apply.
 
 ## Hardware steps
 
@@ -38,7 +40,7 @@ so boards without that LED are unaffected.
 - On the PET: `ip -4 addr show br-jack` shows `10.55.0.1`.
 - On the computer: the PET-OS drive mounts, and `10.55.0.2` is assigned on the network
   interface (ECM on macOS and Linux, RNDIS on Windows).
-- Launch `JackIn.command` (macOS) or `JackIn.sh` (Linux), or `JackIn.ps1` on Windows.
+- Launch `JackIn.command` (macOS), `JackIn.sh` (Linux), or `JackIn.cmd` (Windows).
 
 ## Windows risk
 

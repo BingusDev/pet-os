@@ -212,6 +212,7 @@ size_t chip_count() {
 }
 
 size_t chip_index(const char* id) {
+    if (!id) return kChipCount;
     for (size_t i = 0; i < kChipCount; ++i) {
         if (std::string_view(kChips[i].id) == id) return i;
     }

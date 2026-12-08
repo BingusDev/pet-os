@@ -88,7 +88,7 @@ next link. `[jackin] reports=off` turns the reports off. The newest 200 are kept
 | `drop` | `what`: `full` / `net` | Turn that off (taking access away needs no click) |
 | `run` | `id`, `cmd`, optional `agent` (true: from Alice's loop, shown in the chat) | Run one PowerShell command, as the access mode allows (above) |
 | `trust` | `token` | [T] pressed twice on the PET. 64 hex characters: keep it (Windows: DPAPI for this user, `%APPDATA%\PET-os\jackin-trust.dat`; Mac/Linux: `~/.config/pet-os/jackin-trust`, 0600) and send it as `hello` `trust` from now on. `""`: forget the token (the PET forgot this PC, or didn't know the token it was shown) |
-| `pet` | `operator`, `control`, `terminal`, `trusted` | Sent after `hello` and whenever a grant changes: who runs the PET (`[jackin] operator=`, default the `[navi] owner`, else `Operator`; the app shows it as OPERATOR and on chat lines, never the Windows user), and what the PET lets this PC do. `control`: the PC may open and drive chips ([K] on the PET, or `[jackin] pc_control=on`). `terminal`: it may open Terminal (always its own [K], every session). `trusted`: the PET knew this PC's token, so `control` was on from the start. The PC's own `input` flag is never enough |
+| `pet` | `operator`, `control`, `terminal`, `trusted` | Sent after `hello` and whenever a grant changes: who runs the PET (`[jackin] operator=`, default the `[navi] owner`, else `Operator`; the app shows it as OPERATOR and on chat lines, never the Windows user), and what the PET lets this PC do. `control`: the PC may open and drive chips (on by default unless `[jackin] ask_on_pet=on`, or toggled with [K] on the PET). `terminal`: it may open Terminal (on by default unless `ask_on_pet=on`, when it needs its own [K] every session). `trusted`: the PET knew this PC's token, so `control` was on from the start. The PC's own `input` flag is never enough |
 | `navi` | `name`, `art` | Sent once after `hello`: the PET's `[navi] name` and its `[navi] picture` as base64 (any image the PC can read; `""` when no picture is set, it can't be read, or it is over 1 MB). The app shows this name and picture instead of its packaged Alice and alice.png. An older PET sends no `navi`: keep Alice |
 | `denied` | `what`: `control` / `terminal`, `chip` | An `open` was refused until [K] is pressed on the PET. When it is, the PET opens `chip` itself and sends `pet` with the new grants |
 | `agent_more` | `steps`, `next` | The Navi hit the step cap; ask the operator "Keep going?" and reply `agent_more` |
@@ -96,15 +96,17 @@ next link. `[jackin] reports=off` turns the reports off. The newest 200 are kept
 | `scan` | | Scan again |
 | `net_open` | `id`, `host`, `port` | Sharing: dial `host:port`, then dial PET:7342 and send `tunnel <id>\n`; then pipe bytes both ways |
 | `jackout` | `why` | Drop everything and close the app |
-| `alice` | `ok`, `text`, `heard` (voice transcript), `cmd` (the command she is running next, or empty), `step` (1..8, 0 = none) | Alice's answer to `chat` / `voice`; a `run` with `agent: true` follows when `cmd` is set |
+| `alice` | `ok`, `text`, `heard` (voice transcript), `cmd` (the command she is running next, or empty), `step` (1..25 in Full, 1..8 in Read/Ask; 0 = none) | Alice's answer to `chat` / `voice`; a `run` with `agent: true` follows when `cmd` is set |
 | `chips` | `list`: [`{id, name, number, code, desc, art}`] | The PC-capable chips, sent once after `hello`. `art` is the small label PNG, base64 |
 | `play` | `kind`: `video` / `game`, `title`, `url`; video: `item`, `start`, `base`, `length`, `seekable`, `direct_url` (empty unless `[jellyfin] pc_direct=on`: Jellyfin's own URL with an API key made for this play, which is an administrator key); game: `direct` | Play here instead of on the PET. `url` is on the PET's relay (below). Video: open it in the NOW PLAYING player, seek to `start`; show time = `base` + player position. Game: open `url` in the default browser (`direct` is RomM's own URL, for the log) |
 | `stop_play` | `item` | The PET stopped the video (Esc on the PET, or it left the chip); no `progress` needed |
 | `player` | `cmd`: `seek` / `volume` / `pause`, `by` | The PET's arrows and space while its video plays here |
 | `frame` | `screen`, `w`, `h`, `y`, `n`, `rle` | Changed rows of the PET screen: `n` rows from row `y`. `rle` is base64 of run-length RGB565 (run `1..255` as one byte, then the pixel as two bytes, big-endian), row-major. A new `screen`, size or link starts with a full frame. Sent about 12 times a second while mirroring |
 
-When the control line closes (unplugged, PET left the chip), the app drops
-Full Access, stops sharing and closes.
+When the control line closes unexpectedly (unplugged, PET left the chip), the
+Windows app drops back to Read mode, stops sharing and active jobs, returns to
+HOME, and retries connecting until the PET reappears (while `jackout` closes the
+window). The macOS/Linux client exits with status 1 on link loss.
 
 ## Media relay (PET → PC playback)
 

@@ -38,7 +38,7 @@ SSH hosts, an IR transmitter.
 CardputerZero  (PET-os app, C++ / LVGL)
    │  HTTP + JSON, bearer token, over Tailscale or your LAN
    ▼
-Your computer: PET bridge   (bin/pet-os-bridge.sh → vendor/cardputer-pet-terminal/bridge)
+Your computer: PET bridge   (bin/pet-bridge.sh → vendor/cardputer-pet-terminal/bridge)
    │  openclaw gateway call   (its own session, agent:main:pet by default)
    ▼
 Your Navi  (an OpenClaw agent)
@@ -107,7 +107,7 @@ Then start the bridge with your Navi's name:
 PET_NAVI_NAME=<YourNavi> \
 PET_BRIDGE_TOKEN=<token> \
 BIND_HOST=$(tailscale ip -4) \
-bin/pet-os-bridge.sh
+bin/pet-bridge.sh
 ```
 
 | Variable | Default | What it does |
@@ -281,7 +281,7 @@ lists the snapshot switches, the source layout and the CMake options.
 pet-os/        the app (CMake, LVGL; src/{app,model,view,viewmodel,platform}, tests/)
   config/        pet-os.conf, installed as /etc/pet-os.conf
   jackin/        the Jack In PC apps (Windows, macOS, Linux) and USB gadget script
-bin/             pet-setup.sh, pet-os-bridge.sh, voice-route.mjs, build-device.sh, device-day.sh
+bin/             pet-setup.sh, pet-bridge.sh, voice-route.mjs, build-device.sh, device-day.sh
 vendor/          the PET bridge (from cardputer-pet-terminal)
 mockups/         approved designs; chip art is rendered from chips.html
 CHIPS.md         the Battle Chip folder and ideas

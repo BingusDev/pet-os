@@ -32,6 +32,8 @@ if [ "$1" = "configure" ]; then
             echo "pet-os: /etc/alicepet.conf has your own changes; copy them into /etc/pet-os.local.conf" >&2
         fi
     fi
+    # Force usb-gadget.sh to rebuild the Jack In drive image with this package's client scripts.
+    rm -f /var/lib/pet-os/jackin.img /var/lib/pet-os/jackin.img.sha256
 fi
 
 exit 0

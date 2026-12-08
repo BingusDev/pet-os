@@ -8,12 +8,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <utility>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -46,16 +48,35 @@ bool write_private(const std::string& path, const std::string& text) {
     std::error_code ec;
     fs::create_directories(fs::path(path).parent_path(), ec);
     const std::string tmp = path + ".part";
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return false;
-    const bool ok = ::write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size());
-    ::close(fd);
+    bool ok = ::fchmod(fd, 0600) == 0;
+    size_t written = 0;
+    while (ok && written < text.size()) {
+        const ssize_t n = ::write(fd, text.data() + written, text.size() - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        if (n == 0) {
+            ok = false;
+            break;
+        }
+        written += static_cast<size_t>(n);
+    }
+    if (::close(fd) != 0) ok = false;
     if (!ok) {
         fs::remove(tmp, ec);
         return false;
     }
     fs::rename(tmp, path, ec);
-    return !ec;
+    if (ec) {
+        std::error_code rm_ec;
+        fs::remove(tmp, rm_ec);
+        return false;
+    }
+    return true;
 }
 
 std::string stamp(const char* format) {
@@ -187,17 +208,19 @@ std::string write_report(const std::string& dir, const std::string& host, const 
         path = folder + "/" + safe_host(host) + "-" + stamp("%Y%m%d-%H%M%S") + "-" + std::to_string(n) + ".txt";
     }
     if (!write_private(path, text)) return "";
-    std::vector<fs::path> reports;
+    std::vector<std::pair<fs::file_time_type, fs::path>> reports;
     for (const auto& entry : fs::directory_iterator(folder, ec)) {
-        if (entry.path().extension() == ".txt") reports.push_back(entry.path());
+        if (entry.path().extension() == ".txt") {
+            std::error_code tec;
+            const auto mtime = fs::last_write_time(entry.path(), tec);
+            reports.emplace_back(tec ? fs::file_time_type::min() : mtime, entry.path());
+        }
     }
     if (reports.size() > kMaxReports) {
         // Names end in the time, but start with the host: order by time written.
-        std::sort(reports.begin(), reports.end(), [](const fs::path& a, const fs::path& b) {
-            std::error_code e1, e2;
-            return fs::last_write_time(a, e1) < fs::last_write_time(b, e2);
-        });
-        for (size_t i = 0; i + kMaxReports < reports.size(); ++i) fs::remove(reports[i], ec);
+        std::sort(reports.begin(), reports.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (size_t i = 0; i + kMaxReports < reports.size(); ++i) fs::remove(reports[i].second, ec);
     }
     return path;
 }

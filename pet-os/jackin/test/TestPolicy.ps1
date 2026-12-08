@@ -1,4 +1,4 @@
-﻿# Parses JackIn.ps1 and checks its command policy (Test-ReadOnly / Test-Destructive)
+# Parses JackIn.ps1 and checks its command policy (Test-ReadOnly / Test-Destructive)
 # without opening any window. Works in Windows PowerShell 5.1 and pwsh 7.
 #   powershell -NoProfile -File TestPolicy.ps1 [path\to\JackIn.ps1]
 param([string]$App = (Join-Path (Split-Path -Parent $PSCommandPath) '..\windows\JackIn.ps1'))
@@ -40,7 +40,8 @@ $readOk = @('Get-Process | Sort-Object WS -Descending | Select-Object -First 5',
     'Get-Process | % { $_.Name.ToUpper() }', 'gps | % -Process { $_.Id }', 'Get-Content C:\Windows\win.ini -TotalCount 5',
     'Get-CimInstance Win32_LogicalDisk | ForEach-Object { [pscustomobject]@{ Drive = $_.DeviceID; Free = [int]($_.FreeSpace / 1GB) } }',
     'powercfg /list', 'dsregcmd /status', 'gpresult /r', 'Get-Service | Sort-Object Status | Format-Table -AutoSize', 'ping.exe 10.55.0.1',
-    'Get-ChildItem | Where-Object Length -gt 1MB | Measure-Object Length -Sum', 'Resolve-DnsName example.com', 'Get-Date | Out-String')
+    'Get-ChildItem | Where-Object Length -gt 1MB | Measure-Object Length -Sum', 'Resolve-DnsName example.com', 'Get-Date | Out-String',
+    'w32tm /query /status', 'arp -a', 'manage-bde -status', 'nbtstat -n')
 $readNo = @('Remove-Item C:\temp\x', 'Stop-Process -Name OneDrive', 'ipconfig /release', 'Set-Content x.txt hi', 'sc stop x', 'sc.exe stop wuauserv',
     'Get-Process > procs.txt', 'Get-Process | ForEach-Object { $_.Kill() }', '& $cmd', 'iex "whoami"', 'New-Item x -ItemType File',
     '[IO.File]::Delete("x")', 'Restart-Service spooler', 'Get-Process | Stop-Process', 'cmd /c dir', 'this is ( not valid',
@@ -56,7 +57,12 @@ $readNo = @('Remove-Item C:\temp\x', 'Stop-Process -Name OneDrive', 'ipconfig /r
     'Get-Process | Out-File procs.txt', 'Split-WindowsImage -ImagePath a.wim -SplitImagePath b.swm -FileSize 100', '[scriptblock]::Create("whoami").Invoke()',
     '[xml]$x = Get-Content a.xml', '$env:PATH = "C:\evil"', '$ExecutionContext.InvokeCommand.InvokeScript("whoami")', 'Get-Item C:\x | % { $_.Delete() }',
     'New-Object -ComObject WScript.Shell', '. C:\temp\x.ps1', '& "Remove-Item" C:\x', 'Get-Process | Tee-Object procs.txt', 'winver', 'nbtstat -R',
-    'Invoke-WebRequest http://example.com -OutFile x', '[math]::Round(3.14159, 2)', 'Get-ChildItem -OutVariable x | Set-Content y', 'where.exe /r C:\ *.txt')
+    'Invoke-WebRequest http://example.com -OutFile x', '[math]::Round(3.14159, 2)', 'Get-ChildItem -OutVariable x | Set-Content y', 'where.exe /r C:\ *.txt',
+    # path/module qualified, dash prefixes, appended destructive flags, non-constant native args, dynamic member calls
+    'C:\Windows\System32\ipconfig.exe /all', 'Microsoft.PowerShell.Security\Get-Credential', 'ipconfig -release', 'ipconfig -flushdns',
+    'ipconfig /all /release', 'w32tm -resync', 'w32tm /query /status /resync', 'gpresult -h C:\temp\r.html', 'gpresult /r /h C:\temp\r.html',
+    'powercfg /list /h off', 'powercfg /list -output C:\temp\p.txt', 'manage-bde -status -off C:', 'arp -a -d *', 'arp /d *',
+    'nbtstat -n -R', 'nbtstat /RR', '$f = "/release"; ipconfig $f', 'ipconfig $("/release")', 'ipconfig @args', '$m = "ToString"; (Get-Date).$m()')
 $destructive = @('Remove-Item C:\temp -Recurse', 'del x', 'rd /s /q x', 'Stop-Process -Id 4', 'taskkill /im x.exe /f', 'Uninstall-Package x',
     'msiexec /x {GUID}', 'winget uninstall foo', 'Set-MpPreference -DisableRealtimeMonitoring $true', 'Disable-NetAdapter Wi-Fi',
     'reg delete HKCU\Software\X /f', 'bcdedit /set safeboot minimal', 'shutdown /r /t 0', 'Restart-Computer', 'net user bob /add',
@@ -66,11 +72,16 @@ $destructive = @('Remove-Item C:\temp -Recurse', 'del x', 'rd /s /q x', 'Stop-Pr
     'gci x | % Delete', 'gps x | % Kill', 'gps x | % -MemberName:Kill', '$m = "Kill"; gps x | % $m', 'clc file.txt', 'sp HKLM:\Software\X Name 1',
     'Start-Process cmd "/c del C:\x"', 'Start-Process powershell -Verb RunAs', 'saps C:\Windows\System32\cmd.exe', '[scriptblock]::Create("del x").Invoke()',
     '${function:Get-X} = "Remove-Item C:\x"; Get-X', '${C:\temp\x.txt} = ""', '[IO.File]::Replace("a", "b", $null)', '[IO.File]::WriteAllText("C:\x", "")',
-    '[Diagnostics.Process]::Start("cmd")', 'Set-Alias x Remove-Item; x C:\y', '$ExecutionContext.InvokeCommand.InvokeScript("del x")', 'mshta http://x')
+    '[Diagnostics.Process]::Start("cmd")', 'Set-Alias x Remove-Item; x C:\y', '$ExecutionContext.InvokeCommand.InvokeScript("del x")', 'mshta http://x',
+    # normalized names, dynamic members, Add-Type, Invoke-Item/ii, Start-Process hardening
+    'Microsoft.PowerShell.Management\Remove-Item C:\x', 'C:\Windows\System32\cmd.exe /c dir', 'C:\Windows\System32\taskkill.exe /im notepad.exe /f',
+    'C:\Windows\System32\sc.exe stop wuauserv', '$m = "Kill"; (Get-Process notepad).$m()', '(Get-Process notepad).("Ki" + "ll")()',
+    'Add-Type -TypeDefinition "public class X {}"', 'Invoke-Item C:\temp\evil.bat', 'ii C:\temp\evil.bat',
+    'Start-Process $exe', 'Start-Process -FilePath:cmd.exe', 'Start-Process -FilePath:$exe', 'Start-Process ("cm"+"d")')
 $notDestructive = @('Get-Process', 'ipconfig /all', 'winget list', 'Get-Service spooler', 'Start-Process notepad', 'New-Item C:\temp\x -ItemType Directory',
     'Test-Path C:\x', 'Copy-Item a b', 'net view', 'reg query HKLM\Software', 'cls',
     '"a b".Replace(" ", "_")', '[regex]::Replace("a", "a", "b")', '[string]::Join(",", @(1, 2))', 'gps | % Name', 'gps | % { $_.Name }', '$env:FOO = "bar"',
-    'Start-Process "C:\Program Files\App\app.exe"', '[IO.Path]::Combine("a", "b")', 'Get-Content x | Set-Content y')
+    'Start-Process "C:\Program Files\App\app.exe"', '[IO.Path]::Combine("a", "b")', 'Get-Content x | Set-Content y', 'sc.exe query wuauserv')
 foreach ($c in $readOk) { Check "ReadOnly '$c'" (Test-ReadOnly $c) $true }
 foreach ($c in $readNo) { Check "ReadOnly '$c'" (Test-ReadOnly $c) $false }
 foreach ($c in $destructive) { Check "Destructive '$c'" (Test-Destructive $c) $true }

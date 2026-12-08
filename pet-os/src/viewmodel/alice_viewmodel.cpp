@@ -76,6 +76,7 @@ std::string AliceViewModel::screen_text(const std::string& text) {
 }
 
 std::vector<std::string> AliceViewModel::wrap(const std::string& text, size_t cols) {
+    if (cols == 0) return {};
     std::vector<std::string> lines;
     std::string paragraph;
     const auto flush_paragraph = [&](const std::string& para) {
@@ -177,16 +178,17 @@ void AliceViewModel::handle_key(Key key) {
         show(Screen::Home);
         return;
     }
-    idle_ms_ = 0;
     if (sleeping_) {
-        // Any key wakes back to Home; the waking key is swallowed (a release
-        // still has to reach a chip that is recording).
         if (key == Key::PushToTalkRelease) {
-            if (ChipModule* chip = chip_module(selected_chip_)) chip->handle_key(key);
+            if (ChipModule* chip = active_chip()) chip->handle_key(key);
+            return;
         }
+        // Any key wakes back to Home; the waking key is swallowed.
+        idle_ms_ = 0;
         wake();
         return;
     }
+    idle_ms_ = 0;
 
     switch (screen_) {
     case Screen::Home:
@@ -471,7 +473,8 @@ void AliceViewModel::set_bubble(ChatState state, const std::string& text) {
 
 void AliceViewModel::set_hosts(std::vector<HostRow> hosts) {
     hosts_ = std::move(hosts);
-    selected_host_ = 0;
+    selected_host_ = hosts_.empty() ? 0 : std::min(selected_host_, hosts_.size() - 1);
+    host_details_open_ = false;
     ++revision_;
 }
 

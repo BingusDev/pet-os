@@ -9,6 +9,12 @@
 #include <filesystem>
 #include <fstream>
 
+#if !USE_DESKTOP
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace platform {
 
 #if USE_DESKTOP
@@ -36,7 +42,30 @@ bool write_value(const std::filesystem::path& path, const std::string& value) {
     std::ofstream out(path);
     if (!out) return false;
     out << value;
+    out.flush();
     return static_cast<bool>(out);
+}
+
+bool write_stash(const std::filesystem::path& path, const std::string& value) {
+    const int fd = ::open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    size_t off = 0;
+    bool ok = true;
+    while (off < value.size()) {
+        const ssize_t n = ::write(fd, value.data() + off, value.size() - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        if (n == 0) {
+            ok = false;
+            break;
+        }
+        off += static_cast<size_t>(n);
+    }
+    if (::close(fd) != 0) ok = false;
+    return ok;
 }
 
 long read_number(const std::filesystem::path& path) {
@@ -75,8 +104,8 @@ bool set_screen_level(ScreenLevel level, const std::string& dir, int dim_percent
     }
     std::error_code ec;
     if (level == ScreenLevel::On) std::filesystem::remove(stash_path(), ec);
-    else write_value(stash_path(), std::to_string(normal_brightness));
-    const bool has_power = std::filesystem::exists(node / "bl_power");
+    else write_stash(stash_path(), std::to_string(normal_brightness));
+    const bool has_power = std::filesystem::exists(node / "bl_power", ec);
     if (level == ScreenLevel::Off) {
         const bool ok = write_value(node / "brightness", "0");
         if (has_power) write_value(node / "bl_power", "4");

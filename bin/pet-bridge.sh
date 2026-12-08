@@ -9,9 +9,9 @@
 # Your own Navi: PET_NAVI_NAME (default Alice) is the name the AI answers as, and
 # PET_SESSION_KEY=agent:<your agent id>:pet picks another OpenClaw agent.
 #
-#   BIND_HOST=<mac tailscale ip> bin/pet-os-bridge.sh   tailnet only (for the device)
-#   bin/pet-os-bridge.sh                               127.0.0.1 only (desktop testing)
-#   BIND_HOST=0.0.0.0 bin/pet-os-bridge.sh             every interface (LAN too)
+#   BIND_HOST=<mac tailscale ip> bin/pet-bridge.sh     tailnet only (for the device)
+#   bin/pet-bridge.sh                                  127.0.0.1 only (desktop testing)
+#   BIND_HOST=0.0.0.0 bin/pet-bridge.sh                every interface (LAN too)
 #
 # The bridge drives Alice (agent main, full tools), so any non-loopback bind
 # requires PET_BRIDGE_TOKEN (in .env or the environment); the device sends it
@@ -33,10 +33,16 @@ NAVI_NAME="${PET_NAVI_NAME:-Alice}"
 DEVICE_NAME="${PET_DEVICE_NAME:-PET-os}"
 if [[ -f .env ]]; then
   while IFS= read -r line || [[ -n "$line" ]]; do
-    [[ -z "$line" || "$line" == \#* ]] && continue
+    line="${line%$'\r'}"
+    [[ -z "$line" || "$line" == \#* || "$line" != *=* ]] && continue
     key="${line%%=*}"
     value="${line#*=}"
     [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    if [[ ${#value} -ge 2 && "$value" == \"*\" ]]; then
+      value="${value:1:${#value}-2}"
+    elif [[ ${#value} -ge 2 && "$value" == \'*\' ]]; then
+      value="${value:1:${#value}-2}"
+    fi
     export "$key=$value"
   done < .env
 fi
@@ -46,7 +52,7 @@ if [[ -n "$CALLER_TOKEN" ]]; then export PET_BRIDGE_TOKEN="$CALLER_TOKEN"; fi
 SESSION_KEY="${PET_SESSION_KEY:-agent:main:pet}"
 export OPENCLAW_SESSION_KEY="$SESSION_KEY"
 export PET_SESSION_COMMANDS=0
-export PET_ARTIFACT_DIR="${PET_ARTIFACT_DIR_PET-OS:-/tmp/pet-os-bridge}"
+export PET_ARTIFACT_DIR="${PET_ARTIFACT_DIR_PET_OS:-/tmp/pet-os-bridge}"
 export PET_SESSION_STATE_PATH="$PET_ARTIFACT_DIR/session-state.json"
 export PET_NAVI_NAME="$NAVI_NAME"
 export PET_DEVICE_NAME="$DEVICE_NAME"
@@ -58,7 +64,8 @@ if [[ "$BIND_HOST" != "127.0.0.1" && -z "${PET_BRIDGE_TOKEN:-}" ]]; then
 fi
 
 # Create the session once; delivery stays "none", so replies are only read back by the bridge.
-openclaw gateway call sessions.create --json --params "{\"key\":\"$SESSION_KEY\"}" >/dev/null 2>&1 || true
+SESSION_PARAMS="$(node -e 'process.stdout.write(JSON.stringify({ key: process.argv[1] }))' -- "$SESSION_KEY")"
+openclaw gateway call sessions.create --json --params "$SESSION_PARAMS" >/dev/null 2>&1 || true
 
 # voice-route.mjs adds POST /api/pet/voice (local whisper -> same session); see that file.
 exec node --import "$HERE/bind-host.mjs" --import "$HERE/voice-route.mjs" bridge/server.mjs

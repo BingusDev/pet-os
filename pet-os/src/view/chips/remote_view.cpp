@@ -36,17 +36,62 @@ std::string upper(std::string value) {
 RemoteView::RemoteView(lv_obj_t* root, const AliceFonts& fonts) : fonts_(fonts) {
     frame_ = make_chip_frame(root, kRemoteTheme, fonts_);
     body_ = layer(frame_.body, 0, 0, 320, 139);
+
+    learn_ = layer(frame_.body, 0, 0, 320, 139);
+    set_visible(learn_, false);
+    lv_obj_t* prompt = text(learn_, "Point the real remote at the PET's IR eye and press:",
+                            fonts_.small, kWhite, kLeft + 4, 6);
+    lv_label_set_long_mode(prompt, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(prompt, 300);
+    lv_obj_set_style_text_line_space(prompt, 1, 0);
+    lv_obj_update_layout(prompt);
+    int y = 6 + lv_obj_get_height(prompt);
+    learn_button_ = text(learn_, "", fonts_.small, kYellow, kLeft + 4, y + 2);
+    y += 18;
+
+    // Capture bar: stripes scroll while listening, solid once captured.
+    lv_obj_t* bar = box(learn_, kLeft + 4, y, 296, 20, kRemoteTheme.bg_bottom);
+    set_border(bar, 1, kHi);
+    lv_obj_set_style_radius(bar, 3, 0);
+    lv_obj_set_style_clip_corner(bar, true, 0);
+    learn_stripes_listening_ = layer(bar, -11, 0, 296 + 11, 18);
+    for (int k = 0; k < 28; ++k) {
+        box(learn_stripes_listening_, k * 11, 3, 2, 12, kHi);
+    }
+    learn_stripes_captured_ = layer(bar, 0, 0, 296, 18);
+    for (int x = 0; x < 296; x += 11) {
+        box(learn_stripes_captured_, x, 3, 3, 12, kHi);
+        if (x + 5 < 294) box(learn_stripes_captured_, x + 5, 3, 1, 12, kHi);
+    }
+    set_visible(learn_stripes_captured_, false);
+    y += 26;
+    learn_detail_ = text(learn_, "", fonts_.small, kDim, kLeft + 4, y);
+    learn_next_ = text(learn_, "", fonts_.small, kRemoteTheme.text, kLeft + 4, y + 15);
+}
+
+RemoteView::~RemoteView() {
+    if (frame_.screen && lv_is_initialized()) {
+        lv_obj_delete(frame_.screen);
+    }
 }
 
 void RemoteView::render(const viewmodel::ChipModule& chip) {
     const auto& remote = static_cast<const RemoteChip&>(chip);
+    const bool in_learn = remote.view() == RemoteChip::View::Learn;
+    set_visible(body_, !in_learn);
+    set_visible(learn_, in_learn);
+    if (in_learn) {
+        render_learn(remote);
+        return;
+    }
+    learn_rendered_ = false;
     lv_obj_clean(body_);
     lv_obj_set_style_text_color(frame_.tag, lv_color_hex(kRemoteTheme.text), 0);
     switch (remote.view()) {
     case RemoteChip::View::Devices: render_devices(remote); break;
     case RemoteChip::View::Name: render_name(remote); break;
     case RemoteChip::View::Pad: render_pad(remote); break;
-    case RemoteChip::View::Learn: render_learn(remote); break;
+    case RemoteChip::View::Learn: break;
     case RemoteChip::View::Macros: render_macros(remote); break;
     case RemoteChip::View::MacroRun: render_macro_run(remote); break;
     }
@@ -145,50 +190,85 @@ void RemoteView::render_learn(const RemoteChip& remote) {
     if (!device) return;
     const size_t b = remote.button();
     const auto state = remote.learn_state();
-    lv_label_set_text(frame_.title, ("LEARN · " + clip_cols(upper(device->name), 28)).c_str());
-    lv_label_set_text(frame_.tag, state == RemoteChip::LearnState::Listening  ? "listening"
-                                  : state == RemoteChip::LearnState::Captured ? "captured"
-                                                                              : "no signal");
-    lv_obj_set_style_text_color(frame_.tag, lv_color_hex(state == RemoteChip::LearnState::Listening  ? kYellow
-                                                         : state == RemoteChip::LearnState::Captured ? kGreen
-                                                                                                     : kRed),
-                                0);
-    int y = wrapped("Point the real remote at the PET's IR eye and press:", kWhite, kLeft + 4, 6, 300);
-    text(body_, RemoteChip::kButtons[b], fonts_.small, kYellow, kLeft + 4, y + 2);
-    y += 18;
 
-    // Capture bar: stripes scroll while listening, solid once captured.
-    lv_obj_t* bar = box(body_, kLeft + 4, y, 296, 20, kRemoteTheme.bg_bottom);
-    set_border(bar, 1, kHi);
-    lv_obj_set_style_radius(bar, 3, 0);
-    lv_obj_set_style_clip_corner(bar, true, 0);
-    if (state != RemoteChip::LearnState::Failed) {
-        const int shift = state == RemoteChip::LearnState::Listening ? static_cast<int>(remote.learn_ms() / 60 % 11) : 0;
-        for (int x = -11 + shift; x < 296; x += 11) {
-            if (x + 6 <= 0) continue;
-            box(bar, std::max(0, x), 3, state == RemoteChip::LearnState::Captured ? 3 : 2, 12, kHi);
-            if (state == RemoteChip::LearnState::Captured && x + 5 < 294) box(bar, x + 5, 3, 1, 12, kHi);
+    const std::string title = clip_cols("LEARN · " + upper(device->name), 33);
+    if (!learn_rendered_ || learn_title_ != title) {
+        learn_title_ = title;
+        lv_label_set_text(frame_.title, learn_title_.c_str());
+    }
+    const char* tag = state == RemoteChip::LearnState::Listening  ? "listening"
+                    : state == RemoteChip::LearnState::Captured   ? "captured"
+                                                                  : "no signal";
+    const uint32_t tag_color = state == RemoteChip::LearnState::Listening  ? kYellow
+                             : state == RemoteChip::LearnState::Captured   ? kGreen
+                                                                           : kRed;
+    if (!learn_rendered_ || learn_tag_ != tag) {
+        learn_tag_ = tag;
+        lv_label_set_text(frame_.tag, tag);
+        lv_obj_align(frame_.tag, LV_ALIGN_TOP_RIGHT, -6, 2);
+    }
+    if (!learn_rendered_ || learn_tag_color_ != tag_color) {
+        learn_tag_color_ = tag_color;
+        lv_obj_set_style_text_color(frame_.tag, lv_color_hex(tag_color), 0);
+    }
+
+    if (!learn_rendered_ || learn_button_idx_ != b) {
+        learn_button_idx_ = b;
+        lv_label_set_text(learn_button_, RemoteChip::kButtons[b]);
+    }
+
+    if (!learn_rendered_ || learn_state_ != state) {
+        learn_state_ = state;
+        set_visible(learn_stripes_listening_, state == RemoteChip::LearnState::Listening);
+        set_visible(learn_stripes_captured_, state == RemoteChip::LearnState::Captured);
+    }
+    if (state == RemoteChip::LearnState::Listening) {
+        const int shift = static_cast<int>(remote.learn_ms() / 60 % 11);
+        if (!learn_rendered_ || learn_shift_ != shift) {
+            learn_shift_ = shift;
+            lv_obj_set_x(learn_stripes_listening_, shift - 11);
         }
     }
-    y += 26;
+
+    std::string detail;
+    uint32_t detail_color = kDim;
     if (state == RemoteChip::LearnState::Captured) {
-        text(body_, clip_cols("Captured " + remote.learn_detail() + " · saved as " + RemoteChip::kButtons[b], 42),
-             fonts_.small, kGreen, kLeft + 4, y);
+        detail = clip_cols("Captured " + remote.learn_detail() + " · saved as " + RemoteChip::kButtons[b], 42);
+        detail_color = kGreen;
     } else if (state == RemoteChip::LearnState::Failed) {
-        text(body_, clip_cols(remote.learn_detail(), 42), fonts_.small, kRed, kLeft + 4, y);
+        detail = clip_cols(remote.learn_detail(), 42);
+        detail_color = kRed;
     } else {
-        text(body_, "waiting for a signal...", fonts_.small, kDim, kLeft + 4, y);
+        detail = "waiting for a signal...";
     }
+    if (!learn_rendered_ || learn_detail_text_ != detail) {
+        learn_detail_text_ = detail;
+        lv_label_set_text(learn_detail_, learn_detail_text_.c_str());
+    }
+    if (!learn_rendered_ || learn_detail_color_ != detail_color) {
+        learn_detail_color_ = detail_color;
+        lv_obj_set_style_text_color(learn_detail_, lv_color_hex(detail_color), 0);
+    }
+
+    std::string next_text;
     if (b + 1 < RemoteChip::kButtonCount) {
-        text(body_,
-             std::string("Next: ") + RemoteChip::kButtons[b + 1] + " (" + std::to_string(b + 2) + "/" +
-                 std::to_string(RemoteChip::kButtonCount) + ")",
-             fonts_.small, kRemoteTheme.text, kLeft + 4, y + 15);
+        next_text = std::string("Next: ") + RemoteChip::kButtons[b + 1] + " (" + std::to_string(b + 2) + "/" +
+                    std::to_string(RemoteChip::kButtonCount) + ")";
     } else {
-        text(body_, "Last button: Enter saves this remote", fonts_.small, kRemoteTheme.text, kLeft + 4, y + 15);
+        next_text = "Last button: Enter saves this remote";
     }
-    lv_label_set_text(frame_.footer, state == RemoteChip::LearnState::Failed ? "[R]retry [S]skip [ESC]done"
-                                                                             : "[↵]next [S]skip [T]test-fire [ESC]done");
+    if (!learn_rendered_ || learn_next_text_ != next_text) {
+        learn_next_text_ = next_text;
+        lv_label_set_text(learn_next_, learn_next_text_.c_str());
+    }
+
+    const char* footer = state == RemoteChip::LearnState::Failed ? "[R]retry [S]skip [ESC]done"
+                                                                 : "[↵]next [S]skip [T]test-fire [ESC]done";
+    if (!learn_rendered_ || learn_footer_ != footer) {
+        learn_footer_ = footer;
+        lv_label_set_text(frame_.footer, footer);
+    }
+    learn_rendered_ = true;
 }
 
 void RemoteView::render_macros(const RemoteChip& remote) {
@@ -202,8 +282,9 @@ void RemoteView::render_macros(const RemoteChip& remote) {
                 y + 6, 296);
         return;
     }
+    const size_t first = remote.macro() >= kVisibleRows ? remote.macro() - kVisibleRows + 1 : 0;
     int y = 4;
-    for (size_t i = 0; i < macros.size() && i < kVisibleRows; ++i, y += kRowH) {
+    for (size_t i = first; i < macros.size() && i < first + kVisibleRows; ++i, y += kRowH) {
         row(macros[i].name, std::to_string(macros[i].steps.size()) + " steps", y, i == remote.macro(), kWhite);
     }
 }

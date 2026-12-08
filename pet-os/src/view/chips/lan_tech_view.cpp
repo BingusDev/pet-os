@@ -5,6 +5,7 @@
 #include "view/chips/lan_tech_view.h"
 #include "model/navi.h"
 
+#include <algorithm>
 #include <string>
 
 namespace view {
@@ -48,6 +49,12 @@ LanTechView::LanTechView(lv_obj_t* root, const AliceFonts& fonts, const std::fil
     body_ = layer(frame_.body, 0, 0, 320, 139);
 }
 
+LanTechView::~LanTechView() {
+    if (frame_.screen && lv_is_initialized()) {
+        lv_obj_delete(frame_.screen);
+    }
+}
+
 void LanTechView::render(const viewmodel::ChipModule& chip) {
     const auto& lan = static_cast<const LanTechChip&>(chip);
     lv_obj_clean(body_);
@@ -79,6 +86,7 @@ int LanTechView::check_row(const LanTechChip::Check& check, int y) {
 }
 
 int LanTechView::wrapped(const std::string& value, uint32_t color, int y, int max_h) {
+    if (max_h == 0) return y;
     lv_obj_t* label = text(body_, value, fonts_.small, color, kLeft, y);
     lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(label, kWidth);
@@ -109,15 +117,15 @@ void LanTechView::render_test(const LanTechChip& lan) {
     const int bottom = has_status ? 139 - 14 : 139;
     if (!lan.running() && !lan.verdict().empty()) {
         const std::string verdict = lan.verdict_ok() ? "Verdict: " + lan.verdict() : lan.verdict();
-        wrapped(verdict, lan.verdict_ok() ? kLanTheme.text : kWhite, y + 2, bottom - y - 4);
+        wrapped(verdict, lan.verdict_ok() ? kLanTheme.text : kWhite, y + 2, std::max(0, bottom - y - 4));
     }
     if (has_status) text(body_, clip_cols(lan.status(), 43), fonts_.small, kYellow, kLeft, bottom);
     if (lan.running()) {
         lv_label_set_text(frame_.footer, "testing the jack... [ESC]chips");
     } else if (lan.can_try_static()) {
-        lv_label_set_text(frame_.footer, ("[R]retest [V]try static IP [A]ask " + model::navi_name()).c_str());
+        lv_label_set_text(frame_.footer, ("[R]retest [V]try static IP [A]ask " + clip_cols(model::navi_name(), 10)).c_str());
     } else {
-        lv_label_set_text(frame_.footer, ("[R]retest [D]devices [A]" + model::navi_name() + " [S]save").c_str());
+        lv_label_set_text(frame_.footer, ("[R]retest [D]devices [A]" + clip_cols(model::navi_name(), 12) + " [S]save").c_str());
     }
 }
 
@@ -129,12 +137,14 @@ void LanTechView::render_alice(const LanTechChip& lan) {
     const auto& checks = lan.checks();
     for (size_t i = 0; i < checks.size() && i < 3; ++i) y = check_row(checks[i], y);
     y += 4;
+    const bool has_status = !lan.status().empty();
+    const int bottom = has_status ? 139 - 14 : 139;
     if (lan.alice_waiting()) {
-        wrapped(model::navi_name() + " is reading the results...", kLanTheme.text, y, 0);
+        wrapped(model::navi_name() + " is reading the results...", kLanTheme.text, y, std::max(0, bottom - y - 2));
     } else {
-        wrapped(model::navi_name() + ": " + lan.alice_text(), kWhite, y, 139 - y - 2);
+        wrapped(model::navi_name() + ": " + lan.alice_text(), kWhite, y, std::max(0, bottom - y - 2));
     }
-    if (!lan.status().empty()) text(body_, clip_cols(lan.status(), 43), fonts_.small, kYellow, kLeft, 139 - 14);
+    if (has_status) text(body_, clip_cols(lan.status(), 43), fonts_.small, kYellow, kLeft, 139 - 14);
     lv_label_set_text(frame_.footer, "[R]retest [A]ask again [S]save [ESC]back");
 }
 
@@ -162,7 +172,7 @@ void LanTechView::render_devices(const LanTechChip& lan) {
                                    "will stand out next time."
                                  : "Nothing new in the last day.";
         }
-        wrapped(msg, kLanTheme.text, 6, 0);
+        wrapped(msg, kLanTheme.text, 6, -1);
         return;
     }
     const size_t selected = lan.scroll();
@@ -237,7 +247,7 @@ void LanTechView::render_device(const LanTechChip& lan) {
         if (!list.empty()) list += "  ";
         list += std::to_string(port) + " " + service;
     }
-    wrapped(list, kGreen, y, 139 - y - 2);
+    wrapped(list, kGreen, y, std::max(0, 139 - y - 2));
 }
 
 } // namespace view

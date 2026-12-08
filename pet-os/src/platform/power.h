@@ -6,7 +6,10 @@
 
 #include "model/power_profile.h"
 
+#include <condition_variable>
+#include <mutex>
 #include <string>
+#include <thread>
 
 namespace platform {
 
@@ -24,6 +27,9 @@ namespace platform {
 class PowerManager {
 public:
     explicit PowerManager(std::string sysroot = "");
+    ~PowerManager();
+    PowerManager(const PowerManager&) = delete;
+    PowerManager& operator=(const PowerManager&) = delete;
 
     // One-time knobs (Bluetooth, ACT LED). Call once at start.
     void init();
@@ -39,6 +45,8 @@ private:
     void set_cores(int cores);
     void set_slow_cpu(bool slow);
     void set_wifi_power_save(bool on);
+    void wifi_worker_loop();
+    void stop_wifi_worker();
     std::string wifi_interface() const;
 
     std::string root_;
@@ -46,6 +54,14 @@ private:
     bool applied_{false};
     std::string normal_max_freq_;
     bool warned_{false};
+
+    std::mutex wifi_mutex_;
+    std::condition_variable wifi_cv_;
+    std::thread wifi_thread_;
+    std::string wifi_iface_;
+    bool wifi_want_on_{false};
+    bool wifi_has_pending_{false};
+    bool wifi_stop_{false};
 };
 
 } // namespace platform

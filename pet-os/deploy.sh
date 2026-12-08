@@ -25,6 +25,7 @@ if [[ "${SKIP_BUILD}" != "1" ]]; then
 fi
 
 shopt -s nullglob
+# shellcheck disable=SC2206
 packages=( ${PACKAGE_GLOB} )
 shopt -u nullglob
 
@@ -33,7 +34,12 @@ if (( ${#packages[@]} == 0 )); then
   exit 1
 fi
 
-latest_package="$(ls -t "${packages[@]}" | head -n 1)"
+latest_package="${packages[0]}"
+for pkg in "${packages[@]:1}"; do
+  if [[ "${pkg}" -nt "${latest_package}" ]]; then
+    latest_package="${pkg}"
+  fi
+done
 
 if [[ -z "${REMOTE_USER}" || -z "${REMOTE_HOST}" ]]; then
   printf 'Package ready: %s\n' "${latest_package}" >&2
@@ -46,11 +52,13 @@ remote="${REMOTE_USER}@${REMOTE_HOST}"
 remote_pkg="${REMOTE_DIR}/$(basename "${latest_package}")"
 
 log "Deploy: scp ${latest_package} ${remote}:${remote_pkg}"
-scp "${latest_package}" "${remote}:${remote_pkg}"
+scp -- "${latest_package}" "${remote}:${remote_pkg}"
 
 if [[ "${INSTALL}" == "1" ]]; then
   log "Install: sudo dpkg -i ${remote_pkg} && restart APPLaunch"
-  ssh -t "${remote}" "sudo dpkg -i '${remote_pkg}' && { systemctl --user restart APPLaunch.service 2>/dev/null || sudo systemctl restart APPLaunch.service; }"
+  remote_pkg_q="$(printf '%q' "${remote_pkg}")"
+  # shellcheck disable=SC2029
+  ssh -t "${remote}" "sudo dpkg -i ${remote_pkg_q} && rm -f ${remote_pkg_q} && { export XDG_RUNTIME_DIR=\"/run/user/\$(id -u)\"; systemctl --user restart APPLaunch.service 2>/dev/null || sudo systemctl restart APPLaunch.service; }"
 fi
 
 log "Done: ${latest_package} -> ${remote}:${remote_pkg}"

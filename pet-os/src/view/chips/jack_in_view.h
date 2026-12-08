@@ -16,6 +16,7 @@ namespace view {
 class JackInView : public ChipView {
 public:
     JackInView(lv_obj_t* root, const AliceFonts& fonts);
+    ~JackInView() override;
     lv_obj_t* screen() const override { return frame_.screen; }
     void render(const viewmodel::ChipModule& chip) override;
 
@@ -24,9 +25,9 @@ private:
     void render_waiting(const JackInChip& jack);
     void render_session(const JackInChip& jack);
     void render_log(const JackInChip& jack);
-    void pills(const JackInChip& jack);
-    // A wrapped label; max_h > 0 cuts it with "..." at that height. Returns the y below it.
-    int wrapped(const std::string& value, uint32_t color, int x, int y, int w, int max_h);
+    int pills(const JackInChip& jack);
+    // A wrapped label; max_h > 0 cuts it with "..." at that height, 0 skips, -1 is unbounded.
+    int wrapped(const std::string& value, uint32_t color, int x, int y, int w, int max_h = -1);
 
     AliceFonts fonts_;
     ChipFrame frame_;

@@ -16,6 +16,7 @@ namespace view {
 class LanTechView : public ChipView {
 public:
     LanTechView(lv_obj_t* root, const AliceFonts& fonts, const std::filesystem::path& art_dir);
+    ~LanTechView() override;
     lv_obj_t* screen() const override { return frame_.screen; }
     void render(const viewmodel::ChipModule& chip) override;
 
@@ -27,8 +28,8 @@ private:
     void render_device(const LanTechChip& lan);
     void set_headline(const LanTechChip& lan);
     int check_row(const LanTechChip::Check& check, int y);
-    // A wrapped label; max_h > 0 cuts it with "..." at that height. Returns the y below it.
-    int wrapped(const std::string& value, uint32_t color, int y, int max_h);
+    // A wrapped label; max_h > 0 cuts it with "..." at that height, 0 skips, -1 is unbounded.
+    int wrapped(const std::string& value, uint32_t color, int y, int max_h = -1);
 
     AliceFonts fonts_;
     ChipFrame frame_;

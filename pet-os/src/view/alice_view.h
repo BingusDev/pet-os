@@ -7,7 +7,6 @@
 #include "lvgl.h"
 #include "platform/device_status.h"
 
-#include "model/alice_art.h"
 #include "model/chip_registry.h"
 #include "viewmodel/alice_viewmodel.h"
 #include "view/widgets.h"
@@ -35,6 +34,7 @@ class AliceView {
 public:
     // chip_art_dir holds the chip PNGs rendered from mockups/chips.html (assets/images/chips).
     AliceView(lv_obj_t* root, const AliceFonts& fonts, const std::filesystem::path& chip_art_dir);
+    ~AliceView();
 
     void render(const viewmodel::AliceViewModel& vm);
     // Clock + battery for the status bar. Cheap to call every frame: the clock is
@@ -53,10 +53,6 @@ public:
     const ImageAsset& alice_mini() const { return alice_mini_; }
 
 private:
-    // Sprite slots keep pixel buffers and image descriptors alive for LVGL.
-    static constexpr size_t kSpriteSlots = 1;
-    enum Slot : size_t { kHomeAlice };
-
     // Pre-rendered chip art per chip: large (selected), small (neighbour), tilted (slotted), title text.
     struct ChipArt {
         ImageAsset big;
@@ -65,7 +61,6 @@ private:
         ImageAsset title;
     };
 
-    lv_obj_t* make_bitmap(lv_obj_t* parent, size_t slot, const model::IndexedBitmap& bitmap, int x, int y);
     lv_obj_t* make_image(lv_obj_t* parent, const ImageAsset& asset, int x, int y);
     lv_obj_t* place_inline_icon(lv_obj_t* label, uint32_t char_index, const ImageAsset& icon);
     void load_chip_art(const std::filesystem::path& dir);
@@ -110,6 +105,15 @@ private:
     lv_obj_t* prompt_idle_icon_{nullptr};
     lv_obj_t* prompt_input_{nullptr};
 
+    // Cached Home chat state so typing only updates prompt_input_.
+    bool chat_rendered_{false};
+    viewmodel::ChatState chat_state_{viewmodel::ChatState::Greeting};
+    size_t chat_page_{0};
+    size_t chat_pages_{1};
+    std::string chat_text_;
+    bool chat_typing_{false};
+    std::string chat_input_;
+
     // NET SCAN.
     lv_obj_t* netscan_{nullptr};
     lv_obj_t* netscan_counter_{nullptr};
@@ -118,12 +122,9 @@ private:
     lv_obj_t* netscan_details_{nullptr};
     ImageAsset alice_mini_{};
 
-    std::array<lv_image_dsc_t, kSpriteSlots> descriptors_{};
-    std::array<std::vector<uint8_t>, kSpriteSlots> pixels_{};
     std::array<ChipArt, model::kChipCount> chip_art_{};
     std::array<std::unique_ptr<ChipView>, viewmodel::AliceViewModel::kMaxChips> chip_views_{};
     ImageAsset icon_check_{};
-    ImageAsset icon_bolt_{};
     ImageAsset icon_bolt_large_{};
     ImageAsset icon_mic_{};
     ImageAsset icon_signal_{};
@@ -131,13 +132,12 @@ private:
 
     uint32_t rendered_revision_{UINT32_MAX};
     viewmodel::Screen rendered_screen_{viewmodel::Screen::Boot};
-    size_t rendered_selected_{0};
-    bool rendered_sleeping_{false};
     char clock_text_[8]{};
     char battery_text_[8]{};
     uint32_t last_clock_ms_{0};
     uint32_t last_status_ms_{0};
     bool status_read_once_{false};
+    bool force_clock_refresh_{false};
 };
 
 } // namespace view

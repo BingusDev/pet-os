@@ -5,6 +5,9 @@
 #include "viewmodel/chips/vt_screen.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <climits>
+#include <cstddef>
 #include <cstdlib>
 
 namespace viewmodel::chips {
@@ -36,20 +39,36 @@ std::string VtScreen::row_text(size_t row) const {
 }
 
 void VtScreen::scroll_up(size_t top, size_t bottom, size_t n) {
-    for (size_t i = 0; i < n; ++i) {
-        if (top == 0 && bottom == rows_ - 1) {
-            history_.push_back(row_text(0));
-            if (history_.size() > kHistoryLines) history_.erase(history_.begin());
+    if (top > bottom || bottom >= rows_ || n == 0) return;
+    const size_t span = bottom - top + 1;
+    const size_t shift = std::min(n, span);
+    if (top == 0 && bottom == rows_ - 1) {
+        for (size_t i = 0; i < shift; ++i) {
+            history_.push_back(row_text(i));
+            if (history_.size() > kHistoryLines) history_.pop_front();
         }
-        grid_.erase(grid_.begin() + static_cast<long>(top));
-        grid_.insert(grid_.begin() + static_cast<long>(bottom), Row(cols_, " "));
+    }
+    if (shift < span) {
+        std::rotate(grid_.begin() + static_cast<ptrdiff_t>(top),
+                    grid_.begin() + static_cast<ptrdiff_t>(top + shift),
+                    grid_.begin() + static_cast<ptrdiff_t>(bottom + 1));
+    }
+    for (size_t r = bottom + 1 - shift; r <= bottom; ++r) {
+        erase(r, 0, cols_);
     }
 }
 
 void VtScreen::scroll_down(size_t top, size_t bottom, size_t n) {
-    for (size_t i = 0; i < n; ++i) {
-        grid_.erase(grid_.begin() + static_cast<long>(bottom));
-        grid_.insert(grid_.begin() + static_cast<long>(top), Row(cols_, " "));
+    if (top > bottom || bottom >= rows_ || n == 0) return;
+    const size_t span = bottom - top + 1;
+    const size_t shift = std::min(n, span);
+    if (shift < span) {
+        std::rotate(grid_.begin() + static_cast<ptrdiff_t>(top),
+                    grid_.begin() + static_cast<ptrdiff_t>(bottom + 1 - shift),
+                    grid_.begin() + static_cast<ptrdiff_t>(bottom + 1));
+    }
+    for (size_t r = top; r < top + shift; ++r) {
+        erase(r, 0, cols_);
     }
 }
 
@@ -92,7 +111,13 @@ int VtScreen::param(size_t index, int fallback) const {
     const size_t end = body.find(';', start);
     const std::string field = body.substr(start, end == std::string::npos ? std::string::npos : end - start);
     if (field.empty()) return fallback;
-    return std::atoi(field.c_str());
+    errno = 0;
+    char* tail = nullptr;
+    const long v = std::strtol(field.c_str(), &tail, 10);
+    if (!tail || tail == field.c_str()) return fallback;
+    if (errno == ERANGE || v > INT_MAX) return INT_MAX;
+    if (v < INT_MIN) return INT_MIN;
+    return static_cast<int>(v);
 }
 
 void VtScreen::csi(char f) {
@@ -171,12 +196,15 @@ void VtScreen::csi(char f) {
     case 'h':
     case 'l':
         if (private_mode) {
-            const int mode = param(0, 0);
-            if (mode == 25) cursor_visible_ = f == 'h';
-            // 1049/47/1047: alternate screen. We keep one buffer and clear it on switch.
-            if (mode == 1049 || mode == 47 || mode == 1047) {
-                for (size_t r = 0; r < rows_; ++r) erase(r, 0, cols_);
-                if (f == 'l') { cx_ = saved_cx_; cy_ = saved_cy_; } else { saved_cx_ = cx_; saved_cy_ = cy_; }
+            const size_t count = static_cast<size_t>(std::count(seq_.begin(), seq_.end(), ';')) + 1;
+            for (size_t idx = 0; idx < count; ++idx) {
+                const int mode = param(idx, 0);
+                if (mode == 25) cursor_visible_ = f == 'h';
+                // 1049/47/1047: alternate screen. We keep one buffer and clear it on switch.
+                if (mode == 1049 || mode == 47 || mode == 1047) {
+                    for (size_t r = 0; r < rows_; ++r) erase(r, 0, cols_);
+                    if (f == 'l') { cx_ = saved_cx_; cy_ = saved_cy_; } else { saved_cx_ = cx_; saved_cy_ = cy_; }
+                }
             }
         }
         break;
@@ -195,20 +223,30 @@ void VtScreen::feed(const std::string& bytes) {
                 seq_.clear();
             } else if (c == ']') {
                 mode_ = Mode::Osc;
+            } else if (c == 'P' || c == '_' || c == '^') {
+                mode_ = Mode::StringSkip;
             } else if (c == '(' || c == ')') {
                 mode_ = Mode::Charset;
             } else {
                 if (c == '7') { saved_cx_ = cx_; saved_cy_ = cy_; }
-                else if (c == '8') { cx_ = saved_cx_; cy_ = saved_cy_; }
-                else if (c == 'D') newline();
-                else if (c == 'E') { cx_ = 0; newline(); }
-                else if (c == 'M') { if (cy_ == top_) scroll_down(top_, bottom_, 1); else if (cy_ > 0) --cy_; }
+                else if (c == '8') { cx_ = saved_cx_; cy_ = saved_cy_; wrap_pending_ = false; }
+                else if (c == 'D') { newline(); wrap_pending_ = false; }
+                else if (c == 'E') { cx_ = 0; newline(); wrap_pending_ = false; }
+                else if (c == 'M') {
+                    if (cy_ == top_) scroll_down(top_, bottom_, 1);
+                    else if (cy_ > 0) --cy_;
+                    wrap_pending_ = false;
+                }
                 else if (c == 'c') clear();
                 mode_ = Mode::Text;
             }
             continue;
         case Mode::Csi:
-            if (c >= 0x40 && c <= 0x7e) {
+            if (c == 0x1b) {
+                mode_ = Mode::Escape;
+            } else if (c == 0x18 || c == 0x1a) {
+                mode_ = Mode::Text;
+            } else if (c >= 0x40 && c <= 0x7e) {
                 csi(static_cast<char>(c));
                 mode_ = Mode::Text;
             } else if (seq_.size() < 32) {
@@ -216,7 +254,11 @@ void VtScreen::feed(const std::string& bytes) {
             }
             continue;
         case Mode::Osc:
-            if (c == 0x07) mode_ = Mode::Text;
+            if (c == 0x07 || c == 0x18 || c == 0x1a || c == 0x9c) mode_ = Mode::Text;
+            else if (c == 0x1b) mode_ = Mode::Escape;  // ESC \ terminator
+            continue;
+        case Mode::StringSkip:
+            if (c == 0x18 || c == 0x1a || c == 0x9c) mode_ = Mode::Text;
             else if (c == 0x1b) mode_ = Mode::Escape;  // ESC \ terminator
             continue;
         case Mode::Charset:
@@ -234,7 +276,7 @@ void VtScreen::feed(const std::string& bytes) {
             }
             utf8_need_ = 0;  // malformed: drop and reprocess this byte
         }
-        if (c >= 0xC0) {
+        if (c >= 0xC2 && c <= 0xF4) {
             utf8_.assign(1, static_cast<char>(c));
             utf8_need_ = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : 1;
             continue;
@@ -246,7 +288,7 @@ void VtScreen::feed(const std::string& bytes) {
         case 0x0b:
         case 0x0c: newline(); wrap_pending_ = false; break;
         case '\b': if (cx_ > 0) --cx_; wrap_pending_ = false; break;
-        case '\t': cx_ = std::min(cols_ - 1, (cx_ / 8 + 1) * 8); break;
+        case '\t': cx_ = std::min(cols_ - 1, (cx_ / 8 + 1) * 8); wrap_pending_ = false; break;
         case 0x07: break;
         default:
             if (c >= 0x20 && c < 0x7f) put(std::string(1, static_cast<char>(c)));

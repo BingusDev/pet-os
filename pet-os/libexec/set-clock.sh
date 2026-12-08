@@ -7,7 +7,13 @@
 #   set-clock.sh <unix seconds, UTC>
 # Refuses anything that is not a plain number in a sane range.
 set -eu
-t=${1:-}
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+if [ "$#" -ne 1 ]; then
+    echo "usage: set-clock.sh <unix seconds>" >&2
+    exit 2
+fi
+t=$1
 case "$t" in
     ''|*[!0-9]*) echo "usage: set-clock.sh <unix seconds>" >&2; exit 2 ;;
 esac
@@ -19,5 +25,5 @@ fi
 date -u -s "@$t" >/dev/null
 # Keep it across a reboot where the image has fake-hwclock or systemd's clock file.
 if command -v fake-hwclock >/dev/null 2>&1; then fake-hwclock save >/dev/null 2>&1 || true; fi
-if [ -d /var/lib/systemd/timesync ]; then touch /var/lib/systemd/timesync/clock 2>/dev/null || true; fi
+if [ -f /var/lib/systemd/timesync/clock ]; then touch /var/lib/systemd/timesync/clock 2>/dev/null || true; fi
 echo "clock set to $(date -u '+%Y-%m-%d %H:%M:%S') UTC"

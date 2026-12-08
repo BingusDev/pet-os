@@ -71,6 +71,12 @@ JackInView::JackInView(lv_obj_t* root, const AliceFonts& fonts) : fonts_(fonts) 
     pills_ = layer(frame_.screen, 0, 0, 320, 16);
 }
 
+JackInView::~JackInView() {
+    if (frame_.screen && lv_is_initialized()) {
+        lv_obj_delete(frame_.screen);
+    }
+}
+
 void JackInView::render(const viewmodel::ChipModule& chip) {
     const auto& jack = static_cast<const JackInChip&>(chip);
     lv_obj_clean(body_);
@@ -85,6 +91,7 @@ void JackInView::render(const viewmodel::ChipModule& chip) {
 }
 
 int JackInView::wrapped(const std::string& value, uint32_t color, int x, int y, int w, int max_h) {
+    if (max_h == 0) return y;
     lv_obj_t* label = text(body_, value, fonts_.small, color, x, y);
     lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(label, w);
@@ -98,7 +105,7 @@ int JackInView::wrapped(const std::string& value, uint32_t color, int x, int y, 
     return y + lv_obj_get_height(label);
 }
 
-void JackInView::pills(const JackInChip& jack) {
+int JackInView::pills(const JackInChip& jack) {
     // Right to left: PC net, ADMIN, TRUSTED, FULL / READ-ONLY.
     struct Pill {
         std::string label;
@@ -111,14 +118,17 @@ void JackInView::pills(const JackInChip& jack) {
     if (jack.trusted()) list.push_back({"TRUSTED", kLilac, 0x1a0f3a});
     list.push_back(jack.full() ? Pill{"FULL", kGreen, 0x000000} : Pill{"READ-ONLY", kYellow, 0x3a1f00});
     int right = 316;
+    int left = right;
     for (const auto& p : list) {
         const int w = static_cast<int>(p.label.size()) * kGlyphW + 6;
         right -= w;
+        left = right;
         lv_obj_t* pill = box(pills_, right, 2, w, 12, p.bg);
         lv_obj_set_style_radius(pill, 3, 0);
         text(pill, p.label, fonts_.small, p.ink, 3, 0);
         right -= 3;
     }
+    return left;
 }
 
 void JackInView::render_waiting(const JackInChip& jack) {
@@ -142,23 +152,33 @@ void JackInView::render_waiting(const JackInChip& jack) {
         text(body_, clip_cols(jack.usb_status(), kCols), fonts_.small, jack.usb_ok() ? kDim : kYellow, kLeft, y);
         y += kRowH;
     }
-    if (!jack.status().empty()) wrapped(jack.status(), kGreen, kLeft, y + 4, 304, 139 - y - 6);
+    if (!jack.status().empty()) wrapped(jack.status(), kGreen, kLeft, y + 4, 304, std::max(0, 139 - y - 6));
     lv_label_set_text(frame_.footer, "[L]log [ESC]chips");
 }
 
 void JackInView::render_session(const JackInChip& jack) {
-    lv_label_set_text(frame_.title, clip_cols("JACK IN · " + jack.host(), 26).c_str());
-    pills(jack);
+    const int pills_left = pills(jack);
+    const size_t title_cols = static_cast<size_t>(std::max(0, (pills_left - 10) / kGlyphW));
+    lv_label_set_text(frame_.title, clip_cols("JACK IN · " + jack.host(), title_cols).c_str());
 
     // Host line: "Win 11 · front-desk · admin: requested..."
     int y = 3;
     Row host{body_, fonts_.small, kLeft, y};
     std::string desc = jack.os().empty() ? "PC" : jack.os();
     if (!jack.user().empty()) desc += " · " + jack.user();
-    host.add(clip_cols(desc, 26), kWhite);
-    if (jack.asked_admin()) host.add(" · admin: requested...", kYellow);
-    else if (jack.asked_full()) host.add(" · full: requested...", kYellow);
-    else if (jack.asked_net()) host.add(" · net: requested...", kYellow);
+    const char* suffix = jack.asked_admin()  ? " · admin: requested..."
+                         : jack.asked_full() ? " · full: requested..."
+                         : jack.asked_net()  ? " · net: requested..."
+                                             : nullptr;
+    size_t suffix_cols = 0;
+    if (suffix) {
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(suffix); *p; ++p) {
+            if ((*p & 0xC0) != 0x80) ++suffix_cols;
+        }
+    }
+    const size_t desc_cols = kCols > suffix_cols ? kCols - suffix_cols : 0;
+    host.add(clip_cols(desc, desc_cols), kWhite);
+    if (suffix) host.add(suffix, kYellow);
     y += kRowH;
 
     // Scan: CPU / RAM / disk, then startup + Defender, coloured by how bad.
@@ -209,9 +229,10 @@ void JackInView::render_session(const JackInChip& jack) {
     // Alice, then her suggested fix in a box.
     const int bottom = jack.status().empty() ? 139 : 139 - kRowH;
     if (jack.alice_waiting()) {
-        y = wrapped(model::navi_name() + " is reading the scan...", kPink, kLeft, y, 304, 0);
+        y = wrapped(model::navi_name() + " is reading the scan...", kPink, kLeft, y, 304, std::max(0, bottom - y - 2));
     } else if (!jack.alice_text().empty()) {
-        y = wrapped(model::navi_name() + ": " + jack.alice_text(), kPink, kLeft, y, 304, bottom - y - (has_fix ? 20 : 2));
+        y = wrapped(model::navi_name() + ": " + jack.alice_text(), kPink, kLeft, y, 304,
+                    std::max(0, bottom - y - (has_fix ? 20 : 2)));
     }
     if (has_fix && y + 16 <= bottom) {
         lv_obj_t* fix = box(body_, kLeft - 2, y + 2, 308, 15, 0x120a1c);
@@ -223,7 +244,7 @@ void JackInView::render_session(const JackInChip& jack) {
         text(body_, clip_cols(jack.status(), kCols), fonts_.small, kYellow, kLeft, 139 - kRowH + 1);
     }
     // [K] is shown as what it would do next: allow the PC to drive chips, or take that back.
-    const char* k = jack.pc_control() && jack.pc_wants().empty() ? "[K]pc off" : "[K]pc on";
+    const char* k = jack.pc_control() && jack.pc_wants().empty() ? "[K]no pc" : "[K]pc on";
     const std::string footer = has_fix ? std::string("[↵]fix [F]full [A]adm ") + k + " [L]log [X]OUT"
                                        : std::string("[F]full [A]adm [N]net ") + k + " [L]log [X]OUT";
     lv_label_set_text(frame_.footer, footer.c_str());

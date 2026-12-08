@@ -8,8 +8,11 @@
 #include "viewmodel/chip_module.h"
 #include "viewmodel/chips/bridge_client.h"
 
+#include <atomic>
 #include <map>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace viewmodel::chips {
@@ -57,7 +60,9 @@ public:
     bool handle_key(Key key) override;
     void handle_char(const std::string& utf8) override;
     void tick(uint32_t elapsed_ms) override;
-    bool keep_awake() const override { return running_ || sweeping_ || speed_running_ || probing_; }
+    bool keep_awake() const override {
+        return running_ || sweeping_ || speed_running_ || probing_ || static_running_ || alice_waiting_;
+    }
     bool wants_text() const override { return true; }  // letter hotkeys (R/D/A/S/V/W)
 
     View view() const { return view_; }
@@ -118,17 +123,20 @@ private:
         size_t generation{0};
     };
 
-    void run_tests();
+    void run_tests(bool keep_static = false);
     void sweep();
     void finish();
     void ask_alice();
     void run_speed();
     void try_static();
+    void cancel_static();
     void drop_static();
+    void drop_static_async();
     void probe_device(const Device& device);
     void save_report();
 
     model::PetConfig config_;
+    bool active_{false};
     View view_{View::Test};
     std::vector<Check> checks_;
     bool running_{false};
@@ -141,6 +149,10 @@ private:
     std::string headline_;
     std::string status_;
     size_t generation_{0};
+    size_t sweep_gen_{0};
+    size_t speed_gen_{0};
+    size_t detail_gen_{0};
+    size_t alice_gen_{0};
     Mailbox<Result> results_;
 
     bool speed_running_{false};
@@ -149,6 +161,7 @@ private:
     std::string static_cidr_;
     std::string static_gw_;
     bool static_running_{false};
+    std::shared_ptr<std::atomic<bool>> static_cancel_;
 
     std::vector<Device> devices_;
     bool sweeping_{false};
@@ -163,7 +176,7 @@ private:
 
     std::string alice_text_;
     bool alice_waiting_{false};
-    Mailbox<BridgeReply> alice_;
+    Mailbox<std::pair<size_t, BridgeReply>> alice_;
 };
 
 } // namespace viewmodel::chips

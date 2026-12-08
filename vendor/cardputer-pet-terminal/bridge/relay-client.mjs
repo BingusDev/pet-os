@@ -59,13 +59,14 @@ async function relayFetch(path, options = {}, timeoutMs = 60000) {
   }, timeoutMs);
 }
 
-async function localBridgeFetch(path, body, timeoutMs = 55000) {
+async function localBridgeFetch(path, body, timeoutMs = 55000, method = body !== undefined && body !== null ? 'POST' : 'GET') {
   const headers = {};
   if (LOCAL_BRIDGE_TOKEN) headers.authorization = `Bearer ${LOCAL_BRIDGE_TOKEN}`;
+  const sendBody = method !== 'GET' && method !== 'HEAD' && body !== undefined && body !== null;
   return fetchJson(`${LOCAL_BRIDGE_URL}${path}`, {
-    method: body ? 'POST' : 'GET',
+    method,
     headers,
-    body: body ? JSON.stringify(body) : undefined
+    body: sendBody ? JSON.stringify(body) : undefined
   }, timeoutMs);
 }
 
@@ -79,7 +80,7 @@ function localPathForJob(job) {
 async function pushStatus(force = false) {
   if (!force && Date.now() - lastStatusPushMs < STATUS_INTERVAL_MS) return;
   lastStatusPushMs = Date.now();
-  const local = await localBridgeFetch('/api/pet/status', null, 5000).catch(err => ({
+  const local = await localBridgeFetch('/api/pet/status', null, 5000, 'GET').catch(err => ({
     status: 502,
     body: { ok: false, error: String(err?.message || err) }
   }));
@@ -90,9 +91,17 @@ async function pushStatus(force = false) {
 }
 
 async function processJob(job) {
-  const path = localPathForJob(job);
   const startedAt = Date.now();
-  const local = await localBridgeFetch(path, job.body, 60000);
+  let local;
+  try {
+    const path = localPathForJob(job);
+    local = await localBridgeFetch(path, job.body ?? {}, 60000, 'POST');
+  } catch (err) {
+    local = {
+      status: 502,
+      body: { ok: false, error: String(err?.message || err) }
+    };
+  }
   await relayFetch(`/api/bridge/jobs/${encodeURIComponent(job.id)}/result`, {
     method: 'POST',
     body: JSON.stringify({
@@ -112,8 +121,11 @@ async function main() {
   while (true) {
     try {
       await pushStatus();
-      const { body } = await relayFetch('/api/bridge/jobs/next', {}, 35000);
-      if (body?.job) {
+      const { status, body } = await relayFetch('/api/bridge/jobs/next', {}, 35000);
+      if (status >= 400) {
+        console.warn(`[pet-relay-client] jobs/next returned HTTP ${status}: ${body?.error || ''}`);
+        await sleep(2500);
+      } else if (body?.job) {
         console.log(`[pet-relay-client] job ${body.job.id} ${body.job.kind}`);
         await processJob(body.job);
       } else {

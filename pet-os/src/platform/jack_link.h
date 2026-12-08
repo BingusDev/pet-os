@@ -57,6 +57,8 @@ private:
     int client_fd_{-1};
     std::string buffer_;
     std::string out_;  // lines accepted by send() that the socket hasn't taken yet
+    bool pending_disconnect_{false};
+    void drop_client_internal(bool notify);
     bool flush_some();
 };
 
@@ -96,8 +98,11 @@ private:
 // Decodes standard base64 (padding optional, whitespace skipped); false on bad input.
 bool base64_decode(const std::string& text, std::string& out);
 
-// Sets / clears http(s)_proxy for this process, so curl in every chip uses the relay.
+// Sets / clears the Share PC Internet proxy URL (stored thread-safely in-process,
+// never mutating the process environment at runtime).
 void set_proxy_env(const std::string& proxy_url);
+// Current Share PC Internet proxy URL, or "" when inactive.
+std::string proxy_url();
 // True while set_proxy_env has a proxy set (the status bar shows "PC NET").
 bool proxy_active();
 

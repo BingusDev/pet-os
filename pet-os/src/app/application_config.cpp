@@ -7,9 +7,11 @@
 #include "application_config.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <unistd.h>
 #include <vector>
 
 namespace app {
@@ -118,10 +120,26 @@ bool save_application_config(const std::string& path,
     }
 
     std::vector<std::string> lines;
-    std::ifstream input(path);
-    std::string line;
-    while (std::getline(input, line)) {
-        lines.push_back(line);
+    std::error_code exists_error;
+    const bool exists = std::filesystem::exists(config_path, exists_error);
+    if (exists_error) {
+        error = "could not inspect existing config file: " + exists_error.message();
+        return false;
+    }
+    if (exists) {
+        std::ifstream input(path);
+        if (!input) {
+            error = "could not open existing config file for reading";
+            return false;
+        }
+        std::string line;
+        while (std::getline(input, line)) {
+            lines.push_back(line);
+        }
+        if (input.bad()) {
+            error = "failed while reading existing config file";
+            return false;
+        }
     }
 
     std::vector<std::string> updated;
@@ -163,16 +181,34 @@ bool save_application_config(const std::string& path,
         updated.push_back(dark_mode_line);
     }
 
-    std::ofstream output(path, std::ios::trunc);
-    if (!output) {
-        error = "could not open file for writing";
-        return false;
+    static std::atomic<unsigned long long> tmp_seq{0};
+    const std::filesystem::path tmp_path =
+        config_path.string() + ".tmp." + std::to_string(::getpid()) + "." +
+        std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed));
+    {
+        std::ofstream output(tmp_path, std::ios::trunc);
+        if (!output) {
+            error = "could not open file for writing";
+            return false;
+        }
+        for (const auto& updated_line : updated) {
+            output << updated_line << '\n';
+        }
+        output.flush();
+        if (!output) {
+            output.close();
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+            error = "failed while writing file";
+            return false;
+        }
     }
-    for (const auto& updated_line : updated) {
-        output << updated_line << '\n';
-    }
-    if (!output) {
-        error = "failed while writing file";
+    std::error_code rename_ec;
+    std::filesystem::rename(tmp_path, config_path, rename_ec);
+    if (rename_ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
+        error = "could not replace config file: " + rename_ec.message();
         return false;
     }
 

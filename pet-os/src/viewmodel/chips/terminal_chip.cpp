@@ -60,7 +60,7 @@ std::string sanitize_command(const std::string& command) {
     std::string out;
     for (const char ch : command) {
         const auto c = static_cast<unsigned char>(ch);
-        if (c < 0x20 || c == 0x7f) continue;
+        if (c < 0x20 || c >= 0x7f) continue;
         out += ch;
     }
     return trim(out);
@@ -109,7 +109,10 @@ std::vector<SshConfigHost> read_ssh_config(const std::string& path) {
             for (size_t index : current) {
                 if (key == "hostname") out[index].hostname = value;
                 else if (key == "user") out[index].user = value;
-                else if (key == "port") out[index].port = std::atoi(value.c_str());
+                else if (key == "port") {
+                    const int p = std::atoi(value.c_str());
+                    if (p >= 1 && p <= 65535) out[index].port = p;
+                }
             }
         }
     }
@@ -133,10 +136,11 @@ TerminalChip::TerminalChip(model::PetConfig config) : config_(std::move(config))
         host.target = bookmark.target;
         host.note = bookmark.note;
         host.probe_host = host_part(bookmark.target);
-        host.port = bookmark.port > 0 ? bookmark.port : 22;
+        host.ssh_port = (bookmark.port >= 1 && bookmark.port <= 65535) ? bookmark.port : 0;
+        host.port = host.ssh_port > 0 ? host.ssh_port : 22;
         if (const auto* alias = lookup(bookmark.target)) {
             if (!alias->hostname.empty()) host.probe_host = alias->hostname;
-            if (bookmark.port <= 0 && alias->port > 0) host.port = alias->port;
+            if (host.ssh_port <= 0 && alias->port >= 1 && alias->port <= 65535) host.port = alias->port;
         }
         seen.insert(bookmark.label);
         seen.insert(bookmark.target);
@@ -145,7 +149,7 @@ TerminalChip::TerminalChip(model::PetConfig config) : config_(std::move(config))
     }
     for (const auto& alias : ssh_hosts) {
         const std::string address = alias.hostname.empty() ? alias.alias : alias.hostname;
-        const int port = alias.port > 0 ? alias.port : 22;
+        const int port = (alias.port >= 1 && alias.port <= 65535) ? alias.port : 22;
         if (seen.count(alias.alias) || seen.count(address + ":" + std::to_string(port))) continue;
         Host host;
         host.label = alias.alias;
@@ -164,6 +168,7 @@ void TerminalChip::enter() {
 }
 
 void TerminalChip::probe_all() {
+    if (probes_.busy()) return;
     probed_ = true;
     for (size_t i = 0; i < hosts_.size(); ++i) {
         hosts_[i].reach = Reach::Checking;
@@ -191,18 +196,24 @@ void TerminalChip::connect(size_t index) {
     auto& slot = sessions_[index];
     if (!slot || slot->ended) {
         slot = std::make_unique<Session>();
+        const auto& host = hosts_[index];
+        if (host.target.empty() || host.target.front() == '-') {
+            slot->screen.feed("Invalid SSH target: " + host.target + "\r\n");
+            slot->ended = true;
+            mode_ = Mode::Shell;
+            touch();
+            return;
+        }
         auto argv = platform::proc::split_command(config_.ssh_cmd);
         for (const char* option : {"-tt", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=20"}) {
             argv.emplace_back(option);
         }
         // An explicit bookmark port wins over ssh_config.
-        const auto& host = hosts_[index];
-        for (const auto& bookmark : config_.bookmarks) {
-            if (bookmark.label == host.label && bookmark.port > 0) {
-                argv.emplace_back("-p");
-                argv.push_back(std::to_string(bookmark.port));
-            }
+        if (host.ssh_port >= 1 && host.ssh_port <= 65535) {
+            argv.emplace_back("-p");
+            argv.push_back(std::to_string(host.ssh_port));
         }
+        argv.emplace_back("--");
         argv.push_back(host.target);
         std::string error;
         slot->screen.feed("Connecting to " + host.label + "...\r\n");
@@ -218,6 +229,7 @@ void TerminalChip::connect(size_t index) {
 void TerminalChip::send_to_shell(const std::string& bytes) {
     const auto it = sessions_.find(selected_);
     if (it == sessions_.end()) return;
+    it->second->pending_input.clear();
     if (it->second->ended) {
         // Any key on a closed session goes back to the list.
         if (bytes == "\r") {
@@ -233,7 +245,13 @@ void TerminalChip::send_to_shell(const std::string& bytes) {
 bool TerminalChip::handle_key(Key key) {
     if (mode_ == Mode::Shell) {
         switch (key) {
-        case Key::HoldEscape: mode_ = Mode::Hosts; touch(); return true;
+        case Key::HoldEscape:
+            if (auto it = sessions_.find(selected_); it != sessions_.end()) {
+                it->second->pending_input.clear();
+            }
+            mode_ = Mode::Hosts;
+            touch();
+            return true;
         case Key::Enter: send_to_shell("\r"); return true;
         case Key::Backspace: send_to_shell("\x7f"); return true;
         case Key::Escape: send_to_shell("\x1b"); return true;
@@ -261,16 +279,20 @@ bool TerminalChip::handle_key(Key key) {
                 ask_input_.clear();
                 ask_state_ = AskState::Waiting;
                 wait_ms_ = 0;
+                const size_t gen = ++ask_generation_;
                 const std::string host_desc =
                     host ? "'" + host->label + "' (" + host->target + (host->note.empty() ? "" : ", " + host->note) + ")"
                          : std::string("unknown");
                 const std::string prompt = build_ask_prompt(host_desc, ask_question_);
-                asks_.run([config = config_, prompt]() { return bridge_ask(config, prompt); });
+                asks_.run([config = config_, prompt, gen]() {
+                    return std::make_pair(gen, bridge_ask(config, prompt));
+                });
             }
             touch();
             return true;
         case AskState::Waiting:
             if (key == Key::Escape) {
+                ++ask_generation_;
                 mode_ = Mode::Hosts;  // the reply is dropped when it arrives
                 ask_state_ = AskState::Typing;
                 touch();
@@ -477,8 +499,10 @@ void TerminalChip::tick(uint32_t elapsed_ms) {
             touch();
         }
     }
-    BridgeReply reply;
-    while (asks_.poll(reply)) on_ask_reply(reply);
+    std::pair<size_t, BridgeReply> reply;
+    while (asks_.poll(reply)) {
+        if (reply.first == ask_generation_) on_ask_reply(reply.second);
+    }
     if (mode_ == Mode::Ask && ask_state_ == AskState::Waiting) {
         const int before = thinking_dots();
         wait_ms_ += elapsed_ms;
@@ -503,19 +527,21 @@ void TerminalChip::tick(uint32_t elapsed_ms) {
     }
     // Suggested command waiting for a shell: type it (no Enter) once a prompt is on
     // screen and output has settled; give up if none shows.
-    if (auto it = sessions_.find(selected_); it != sessions_.end() && !it->second->pending_input.empty()) {
-        Session& session = *it->second;
-        session.pending_ms += elapsed_ms;
-        if (session.ended) {
-            session.pending_input.clear();
-        } else if (session.had_output && session.quiet_ms >= kPromptQuietMs && at_shell_prompt(session)) {
-            session.pty.write(session.pending_input);
-            session.pending_input.clear();
-            touch();
-        } else if (session.pending_ms >= kPromptWaitMs) {
-            session.pending_input.clear();
-            session.screen.feed("\r\n[no shell prompt seen; suggested command not typed]\r\n");
-            touch();
+    if (mode_ == Mode::Shell) {
+        if (auto it = sessions_.find(selected_); it != sessions_.end() && !it->second->pending_input.empty()) {
+            Session& session = *it->second;
+            session.pending_ms += elapsed_ms;
+            if (session.ended) {
+                session.pending_input.clear();
+            } else if (session.had_output && session.quiet_ms >= kPromptQuietMs && at_shell_prompt(session)) {
+                session.pty.write(session.pending_input);
+                session.pending_input.clear();
+                touch();
+            } else if (session.pending_ms >= kPromptWaitMs) {
+                session.pending_input.clear();
+                session.screen.feed("\r\n[no shell prompt seen; suggested command not typed]\r\n");
+                touch();
+            }
         }
     }
 

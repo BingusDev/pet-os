@@ -15,9 +15,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdlib>
 
 #include <fstream>
+#include <set>
 #include <sstream>
 
 namespace platform::lan {
@@ -88,6 +90,35 @@ bool pick_link(const std::string& preferred, Link& out) {
             found = true;
         }
     }
+    if (!found) {
+        // Fall back to a wired interface that has carrier even without an IPv4 lease yet.
+        std::set<std::string> seen;
+        for (ifaddrs* it = list; it; it = it->ifa_next) {
+            if (!it->ifa_name || (it->ifa_flags & IFF_LOOPBACK)) continue;
+            const std::string name = it->ifa_name;
+            if (!seen.insert(name).second) continue;
+            if (!preferred.empty() && name != preferred) continue;
+            if (preferred.empty() && (name.rfind("utun", 0) == 0 || name.rfind("tailscale", 0) == 0 || name.rfind("docker", 0) == 0)) continue;
+            Link link;
+            link.name = name;
+            link.carrier = (it->ifa_flags & IFF_RUNNING) != 0;
+            link.wired = looks_wired(name);
+#if !defined(__APPLE__)
+            const std::string sys = "/sys/class/net/" + name;
+            link.wired = !std::ifstream(sys + "/wireless") && looks_wired(name);
+            link.carrier = read_line(sys + "/carrier") == "1";
+            const std::string speed = read_line(sys + "/speed");
+            link.speed_mbps = speed.empty() ? -1 : std::atoi(speed.c_str());
+            link.duplex = read_line(sys + "/duplex");
+            link.mac = read_line(sys + "/address");
+#endif
+            if (link.wired && link.carrier) {
+                best = link;
+                found = true;
+                break;
+            }
+        }
+    }
     freeifaddrs(list);
 #if defined(__APPLE__)
     if (found) {
@@ -128,10 +159,15 @@ std::string default_gateway(const std::string& interface_name) {
         const auto w = words(line);
         if (w.size() < 3 || w[1] != "00000000") continue;
         if (!interface_name.empty() && w[0] != interface_name) continue;
-        const unsigned long gw = std::stoul(w[2], nullptr, 16);
+        char* end = nullptr;
+        errno = 0;
+        const unsigned long gw = std::strtoul(w[2].c_str(), &end, 16);
+        if (errno != 0 || !end || *end != '\0') continue;
         in_addr addr{};
         addr.s_addr = static_cast<in_addr_t>(gw);
-        return inet_ntoa(addr);
+        char buf[INET_ADDRSTRLEN] = {};
+        if (!inet_ntop(AF_INET, &addr, buf, sizeof(buf))) continue;
+        return buf;
     }
     return {};
 #endif
@@ -194,11 +230,16 @@ std::vector<Neighbor> neighbors(const std::string& interface_name) {
         const size_t l = line.find('(');
         const size_t r = line.find(')');
         const size_t at = line.find(" at ");
-        if (l == std::string::npos || r == std::string::npos || at == std::string::npos) continue;
-        const std::string mac = words(line.substr(at + 4))[0];
+        if (l == std::string::npos || r == std::string::npos || r <= l + 1 || at == std::string::npos) continue;
+        const auto w = words(line.substr(at + 4));
+        if (w.empty()) continue;
+        const std::string& mac = w[0];
         if (mac == "(incomplete)" || mac == "ff:ff:ff:ff:ff:ff") continue;
         const std::string ip = line.substr(l + 1, r - l - 1);
-        if (ip.rfind("224.", 0) == 0 || ip.rfind("239.", 0) == 0 || ip.find(".255") == ip.size() - 4) continue;
+        if (ip.rfind("224.", 0) == 0 || ip.rfind("239.", 0) == 0 ||
+            (ip.size() >= 4 && ip.compare(ip.size() - 4, 4, ".255") == 0)) {
+            continue;
+        }
         out.push_back({ip, mac, ""});
     }
 #else
@@ -229,11 +270,14 @@ std::string reverse_name(const std::string& ip) {
 
 Speed speed_test(const std::string& down_url, const std::string& up_url, size_t up_bytes, int seconds) {
     Speed speed;
-    const std::string limit = std::to_string(std::max(2, seconds));
+    const int clamped_s = std::max(2, seconds);
+    const std::string limit = std::to_string(clamped_s);
+    const int capture_ms = (clamped_s + 5) * 1000;
     std::string out;
     // speed_download is bytes/s over the transfer; a capped (exit 28) run still counts.
-    int rc = proc::run_capture({"curl", "-sS", "-o", "/dev/null", "--max-time", limit, "-w", "%{speed_download}", down_url},
-                               out, (seconds + 5) * 1000, false);
+    int rc = proc::run_capture({"curl", "-sS", "-o", "/dev/null", "--max-time", limit, "-w", "%{speed_download}",
+                                "--", down_url},
+                               out, capture_ms, false);
     if (rc == 0 || rc == 28) speed.down_mbps = std::atof(out.c_str()) * 8.0 / 1e6;
     else speed.error = rc == -1 ? "curl missing" : "download test failed (" + std::to_string(rc) + ")";
 
@@ -241,25 +285,50 @@ Speed speed_test(const std::string& down_url, const std::string& up_url, size_t 
     const int fd = mkstemp(path);
     if (fd >= 0) {
         const std::string chunk(64 * 1024, 'x');
-        for (size_t written = 0; written < up_bytes; written += chunk.size()) {
-            if (write(fd, chunk.data(), chunk.size()) < 0) break;
+        bool write_ok = true;
+        size_t written = 0;
+        while (written < up_bytes && write_ok) {
+            const size_t want = std::min(chunk.size(), up_bytes - written);
+            size_t off = 0;
+            while (off < want) {
+                const ssize_t n = write(fd, chunk.data() + off, want - off);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) {
+                    write_ok = false;
+                    break;
+                }
+                off += static_cast<size_t>(n);
+            }
+            written += off;
         }
-        close(fd);
-        out.clear();
-        rc = proc::run_capture({"curl", "-sS", "-o", "/dev/null", "--max-time", limit, "-w", "%{speed_upload}",
-                                "--data-binary", std::string("@") + path, up_url},
-                               out, (seconds + 5) * 1000, false);
-        unlink(path);
-        if (rc == 0 || rc == 28) speed.up_mbps = std::atof(out.c_str()) * 8.0 / 1e6;
-        else if (speed.error.empty()) speed.error = "upload test failed (" + std::to_string(rc) + ")";
+        if (close(fd) != 0) write_ok = false;
+        if (!write_ok) {
+            unlink(path);
+            if (speed.error.empty()) speed.error = "upload temp write failed";
+        } else {
+            out.clear();
+            rc = proc::run_capture({"curl", "-sS", "-o", "/dev/null", "--max-time", limit, "-w", "%{speed_upload}",
+                                    "--data-binary", std::string("@") + path, "--", up_url},
+                                   out, capture_ms, false);
+            unlink(path);
+            if (rc == 0 || rc == 28) speed.up_mbps = std::atof(out.c_str()) * 8.0 / 1e6;
+            else if (speed.error.empty()) speed.error = "upload test failed (" + std::to_string(rc) + ")";
+        }
     }
     return speed;
 }
 
 double ping_ms(const std::string& ip, int count) {
+    const int clamped_count = std::max(1, count);
     std::string out;
-    const int rc = proc::run_capture({"ping", "-n", "-q", "-c", std::to_string(count), "-W", "1", ip}, out,
-                                     (count + 2) * 1000, true);
+#if defined(__APPLE__)
+    const char* wait_arg = "1000";
+#else
+    const char* wait_arg = "1";
+#endif
+    const int rc = proc::run_capture(
+        {"ping", "-n", "-q", "-c", std::to_string(clamped_count), "-W", wait_arg, "--", ip}, out,
+        (clamped_count + 2) * 1000, true);
     if (rc != 0) return -1;
     // "rtt min/avg/max/mdev = 0.031/0.045/0.061/0.012 ms" (Linux) or "round-trip ..." (macOS).
     const auto eq = out.find(" = ");

@@ -66,10 +66,16 @@ public:
     void run(std::function<T()> job) {
         ++inbox_->pending;
         std::thread([inbox = inbox_, job = std::move(job)]() {
-            T value = job();
-            std::lock_guard<std::mutex> lock(inbox->mutex);
-            inbox->items.push_back(std::move(value));
-            --inbox->pending;
+            struct PendingGuard {
+                std::shared_ptr<Inbox> inbox;
+                ~PendingGuard() { --inbox->pending; }
+            } guard{inbox};
+            try {
+                T value = job();
+                std::lock_guard<std::mutex> lock(inbox->mutex);
+                inbox->items.push_back(std::move(value));
+            } catch (...) {
+            }
         }).detach();
     }
 

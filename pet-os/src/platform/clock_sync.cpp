@@ -34,8 +34,12 @@ long long parse_http_date(const std::string& text) {
     if (std::sscanf(text.c_str() + comma + 1, " %d %3s %d %d:%d:%d", &day, month, &year, &hour, &minute, &second) != 6) {
         return 0;
     }
+    if (std::strlen(month) != 3) return 0;
     const char* at = std::strstr(kMonths, month);
-    if (!at || (at - kMonths) % 3 != 0 || year < 2000 || day < 1 || day > 31) return 0;
+    if (!at || (at - kMonths) % 3 != 0 || year < 2000 || day < 1 || day > 31 ||
+        hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60) {
+        return 0;
+    }
     std::tm tm{};
     tm.tm_year = year - 1900;
     tm.tm_mon = static_cast<int>((at - kMonths) / 3);
@@ -43,13 +47,16 @@ long long parse_http_date(const std::string& text) {
     tm.tm_hour = hour;
     tm.tm_min = minute;
     tm.tm_sec = second;
-    return static_cast<long long>(timegm(&tm));
+    const std::time_t t = timegm(&tm);
+    return t > 0 ? static_cast<long long>(t) : 0;
 }
 
 bool offer(const std::string& command, long long offered, bool trusted, const char* source) {
     if (command.empty() || offered <= 0) return false;
     const long long now = static_cast<long long>(std::time(nullptr));
     if (!should_set(now, offered, trusted)) return false;
+    auto argv = proc::split_command(command);
+    if (argv.empty()) return false;
     static std::atomic<long long> last_try_ms{0};
     const long long mono = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::steady_clock::now().time_since_epoch())
@@ -58,7 +65,6 @@ bool offer(const std::string& command, long long offered, bool trusted, const ch
     if (last != 0 && mono - last < 60000) return false;
     if (!last_try_ms.compare_exchange_strong(last, mono)) return false;
     LOG_INFO("clock: {} says it is {} (PET says {}): setting the clock", source, offered, now);
-    auto argv = proc::split_command(command);
     argv.push_back(std::to_string(offered));
     std::thread([argv]() {
         std::string out;

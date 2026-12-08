@@ -43,6 +43,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <thread>
@@ -171,6 +172,9 @@ private:
         g_last_local_key_ms = lv_tick_get();
         if (g_jack_blanked) {
             g_jack_blanked = false;
+            if (self && self->vm_.sleeping()) {
+                self->vm_.handle_key(viewmodel::Key::Up);
+            }
             return true;
         }
         if (!self) {
@@ -284,12 +288,14 @@ void pc_pointer_event(viewmodel::AliceViewModel& vm, const viewmodel::chips::Jac
         g_pc_pointer.indev = lv_indev_create();
         lv_indev_set_type(g_pc_pointer.indev, LV_INDEV_TYPE_POINTER);
         lv_indev_set_read_cb(g_pc_pointer.indev, pc_pointer_read);
+        lv_indev_set_mode(g_pc_pointer.indev, LV_INDEV_MODE_EVENT);
     }
     if (input.x >= 0 && input.y >= 0) {
         g_pc_pointer.x = input.x;
         g_pc_pointer.y = input.y;
     }
     g_pc_pointer.pressed = input.down;
+    lv_indev_read(g_pc_pointer.indev);
     if (input.down || input.x < 0 || input.y < 0) return;
     int steps = 0;
     bool horizontal = false;
@@ -378,6 +384,7 @@ void update_pc_overlay(viewmodel::AliceViewModel& vm, const view::AliceFonts& fo
         g_overlay.host = view::text(g_overlay.root, "", fonts.small, view::kCyan, 112, 96);
         lv_obj_t* foot = view::box(g_overlay.root, 0, 156, 320, 14, view::kPanelBlue);
         view::text(foot, "The PC has the controls  [X] jack out", fonts.tiny, view::kHintBlue, 6, 1);
+        no_clicks(g_overlay.root);
     }
     if (g_overlay.chip != active->id()) {
         g_overlay.chip = active->id();
@@ -386,14 +393,16 @@ void update_pc_overlay(viewmodel::AliceViewModel& vm, const view::AliceFonts& fo
         g_overlay.art = view::ImageAsset{};
         if (view::load_png(art_dir / (g_overlay.chip + "-big.png"), g_overlay.art)) {
             g_overlay.art_obj = view::image(g_overlay.root, g_overlay.art, 14, 26);
+            no_clicks(g_overlay.root);
         }
         const size_t index = model::chip_index(g_overlay.chip.c_str());
         const std::string name = index < model::kChipCount ? model::chip_at(index).name : g_overlay.chip;
         lv_label_set_text(g_overlay.name, name.c_str());
     }
     const std::string host = jack->host().empty() ? "the PC" : jack->host();
-    if (std::string(lv_label_get_text(g_overlay.host)) != host) lv_label_set_text(g_overlay.host, host.c_str());
-    no_clicks(g_overlay.root);
+    if (std::strcmp(lv_label_get_text(g_overlay.host), host.c_str()) != 0) {
+        lv_label_set_text(g_overlay.host, host.c_str());
+    }
     if (!g_overlay.visible) {
         view::set_visible(g_overlay.root, true);
         lv_obj_move_foreground(g_overlay.root);
@@ -962,7 +971,13 @@ int Application::run() {
     DesktopSimulatorFrame simulator_frame(assets);
     auto* display = simulator_frame.display();
 #else
-    auto* display = init_device_display();
+    struct DeviceDisplayGuard {
+        lv_display_t* display{nullptr};
+        ~DeviceDisplayGuard() {
+            if (display) lv_display_delete(display);
+        }
+    } display_guard{init_device_display()};
+    auto* display = display_guard.display;
     // The fbdev/DRM drivers give LVGL a clock but no delay, so lv_delay_ms()
     // busy-spun the main loop at 100% of a core. Sleep in the kernel instead.
     lv_delay_set_cb([](uint32_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); });
@@ -981,9 +996,10 @@ int Application::run() {
         assets.load_standard_font(33),
         assets.load_standard_font(11),
     };
-    if (!alice_fonts.tiny) {
-        alice_fonts = {LV_FONT_DEFAULT, LV_FONT_DEFAULT, LV_FONT_DEFAULT, LV_FONT_DEFAULT};
-    }
+    if (!alice_fonts.tiny)  alice_fonts.tiny  = LV_FONT_DEFAULT;
+    if (!alice_fonts.body)  alice_fonts.body  = LV_FONT_DEFAULT;
+    if (!alice_fonts.title) alice_fonts.title = LV_FONT_DEFAULT;
+    if (!alice_fonts.small) alice_fonts.small = LV_FONT_DEFAULT;
 
     lv_obj_t* root = lv_screen_active();
     lv_obj_set_style_bg_color(root, lv_color_hex(0x061633), 0);
@@ -1023,6 +1039,36 @@ int Application::run() {
         g_jack_keys = jack;
     }
     KeyRouter keys(view_model);
+
+    // Runs before view, display, and AssetManager destruct so active chips leave
+    // cleanly and LVGL objects/indevs are deleted before fonts are freed.
+    struct ShutdownGuard {
+        viewmodel::AliceViewModel& vm;
+        ~ShutdownGuard() {
+            if (auto* active = vm.active_chip()) active->leave();
+            if (g_jack_keys && g_jack_keys->connected()) {
+                g_jack_keys->set_switching(false);
+                g_jack_keys->leave();
+            }
+            if (g_overlay.root) {
+                lv_obj_delete(g_overlay.root);
+                g_overlay.root = nullptr;
+            }
+            g_overlay.name = nullptr;
+            g_overlay.host = nullptr;
+            g_overlay.art_obj = nullptr;
+            g_overlay.art = view::ImageAsset{};
+            g_overlay.chip.clear();
+            g_overlay.visible = false;
+            if (g_pc_pointer.indev) {
+                lv_indev_delete(g_pc_pointer.indev);
+                g_pc_pointer.indev = nullptr;
+            }
+            g_jack_keys = nullptr;
+            g_pc_operating = false;
+            g_jack_blanked = false;
+        }
+    } shutdown_guard{view_model};
 
     LOG_INFO("PET-os started at {}x{}", lv_display_get_horizontal_resolution(display),
              lv_display_get_vertical_resolution(display));
@@ -1129,9 +1175,7 @@ int Application::run() {
         if (!external) mirror_frame(view_model, now_ms);
         if (screen_on) {
             // Sleep until LVGL's next timer is due (indev read, redraw, animation),
-            // between 5 ms and one 30 fps frame, instead of spinning every 5 ms.
-            // Sleep in the kernel directly: on the device LVGL's delay hook ended up
-            // unset at runtime, so lv_delay_ms() busy-spun a whole core (rev15 fix).
+            // between 5 ms and one 30 fps frame, waking immediately on key input.
             // A blanked jack-in panel needs no 30 fps: a slower loop still serves
             // the PC link, the mirror (12 fps cap) and input.
             if (g_jack_blanked && !jack_mirroring) {
@@ -1140,11 +1184,12 @@ int Application::run() {
                 platform::wait_for_key_input(100);
             } else {
                 const uint32_t floor_ms = g_jack_blanked ? 20 : 5;
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(std::clamp<uint32_t>(next_timer_ms, floor_ms, 33)));
+                const int sleep_ms = static_cast<int>(std::clamp<uint32_t>(next_timer_ms, floor_ms, 33));
+                platform::wait_for_key_input(sleep_ms);
             }
-        } else {
+        } else if (view_model.sleeping()) {
             // Napping: wait in the kernel for a key, waking once a second for workers.
+            // Re-checking sleeping() after lv_timer_handler() avoids a 1 s wake lag.
             platform::wait_for_key_input(1000);
         }
     }

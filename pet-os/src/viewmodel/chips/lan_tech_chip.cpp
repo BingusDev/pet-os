@@ -48,16 +48,22 @@ LanTechChip::LanTechChip(model::PetConfig config) : config_(std::move(config)) {
     }
 }
 
-LanTechChip::~LanTechChip() { drop_static(); }
+LanTechChip::~LanTechChip() {
+    cancel_static();
+    drop_static();
+}
 
 void LanTechChip::enter() {
+    active_ = true;
     if (!tested_) run_tests();
 }
 
 void LanTechChip::leave() {
+    active_ = false;
+    cancel_static();
     // A [V] static address is only for this test session.
     if (!static_cidr_.empty()) {
-        drop_static();
+        drop_static_async();
         tested_ = false;
     }
     view_ = View::Test;
@@ -107,20 +113,48 @@ std::string LanTechChip::merge_known(const std::string& known, bool existed, lon
     return out;
 }
 
-void LanTechChip::run_tests() {
+void LanTechChip::run_tests(bool keep_static) {
+    std::string drop_iface, drop_cidr, drop_gw;
+    if (!keep_static) {
+        cancel_static();
+        if (!static_cidr_.empty()) {
+            drop_iface = iface_;
+            drop_cidr = std::move(static_cidr_);
+            drop_gw = std::move(static_gw_);
+            static_cidr_.clear();
+            static_gw_.clear();
+        }
+    }
     tested_ = true;
     running_ = true;
+    sweeping_ = false;
+    speed_running_ = false;
+    probing_ = false;
+    alice_waiting_ = false;
     view_ = View::Test;
     verdict_.clear();
     status_.clear();
-    speed_running_ = false;
+    devices_.clear();
+    alice_text_.clear();
+    own_ip_.clear();
+    gateway_.clear();
+    baseline_ = false;
+    new_only_ = false;
+    scroll_ = 0;
     headline_ = "testing";
     for (auto& check : checks_) {
         check.state = State::Pending;
         check.value = "...";
     }
     const size_t gen = ++generation_;
-    results_.run([preferred = config_.lan_interface, gen]() {
+    ++sweep_gen_;
+    ++speed_gen_;
+    ++detail_gen_;
+    ++alice_gen_;
+    results_.run([preferred = config_.lan_interface, gen, drop_iface, drop_cidr, drop_gw]() {
+        if (!drop_cidr.empty()) {
+            platform::lan::remove_static(drop_iface, drop_cidr, drop_gw);
+        }
         Result r;
         r.kind = Result::Kind::Test;
         r.generation = gen;
@@ -216,25 +250,25 @@ void LanTechChip::finish() {
 }
 
 void LanTechChip::sweep() {
-    if (sweeping_ || own_ip_.empty()) return;
+    const size_t dot = own_ip_.rfind('.');
+    if (sweeping_ || own_ip_.empty() || dot == std::string::npos) return;
     sweeping_ = true;
     view_ = View::Devices;
     scroll_ = 0;
-    const size_t gen = generation_;
-    std::string known_path;
-    if (!own_ip_.empty()) {
-        known_path = platform::proc::expand_home(config_.lan_known_dir) + "/" +
-                     own_ip_.substr(0, own_ip_.rfind('.')) + ".x-" + iface_ + ".txt";
-    }
+    const size_t gen = ++sweep_gen_;
+    const std::string known_path =
+        platform::proc::expand_home(config_.lan_known_dir) + "/" + own_ip_.substr(0, dot) + ".x-" + iface_ + ".txt";
     results_.run([iface = iface_, own = own_ip_, gen, known_path]() {
         Result r;
         r.kind = Result::Kind::Sweep;
         r.own_ip = own;
         r.iface = iface;
         r.generation = gen;
+        const size_t last_dot = own.rfind('.');
+        if (last_dot == std::string::npos) return r;
         // nmap-lite: touch every /24 neighbour (TCP 80, short timeout) so the ARP
         // table fills, then read it. 32 probes at a time.
-        const std::string prefix = own.substr(0, own.rfind('.') + 1);
+        const std::string prefix = own.substr(0, last_dot + 1);
         std::atomic<int> next{1};
         std::vector<std::thread> pool;
         for (int t = 0; t < 32; ++t) {
@@ -247,7 +281,22 @@ void LanTechChip::sweep() {
         for (auto& th : pool) th.join();
         for (const auto& n : platform::lan::neighbors(iface)) {
             if (n.ip.rfind(prefix, 0) != 0) continue;
-            r.devices.push_back({n.ip, n.mac, platform::lan::reverse_name(n.ip), false, false});
+            r.devices.push_back({n.ip, n.mac, "", false, false});
+        }
+        // Resolve reverse DNS names in parallel (bounded batch).
+        if (!r.devices.empty()) {
+            std::atomic<size_t> next_idx{0};
+            const size_t workers = std::min<size_t>(8, r.devices.size());
+            std::vector<std::thread> dns_pool;
+            dns_pool.reserve(workers);
+            for (size_t t = 0; t < workers; ++t) {
+                dns_pool.emplace_back([&]() {
+                    for (size_t idx = next_idx++; idx < r.devices.size(); idx = next_idx++) {
+                        r.devices[idx].name = platform::lan::reverse_name(r.devices[idx].ip);
+                    }
+                });
+            }
+            for (auto& th : dns_pool) th.join();
         }
         // Who's new: devices first seen on this network in the last day.
         std::error_code ec;
@@ -260,8 +309,15 @@ void LanTechChip::sweep() {
         std::filesystem::create_directories(std::filesystem::path(known_path).parent_path(), ec);
         std::ofstream(known_path) << updated;
         r.devices.push_back({own, "", "this PET", true, false});
-        std::sort(r.devices.begin(), r.devices.end(), [](const Device& a, const Device& b) {
-            return std::atoi(a.ip.c_str() + a.ip.rfind('.') + 1) < std::atoi(b.ip.c_str() + b.ip.rfind('.') + 1);
+        auto ip_key = [](const std::string& ip) -> uint32_t {
+            in_addr addr{};
+            if (::inet_pton(AF_INET, ip.c_str(), &addr) == 1) return ntohl(addr.s_addr);
+            return 0;
+        };
+        std::sort(r.devices.begin(), r.devices.end(), [&](const Device& a, const Device& b) {
+            const uint32_t ka = ip_key(a.ip);
+            const uint32_t kb = ip_key(b.ip);
+            return ka != kb ? ka < kb : a.ip < b.ip;
         });
         return r;
     });
@@ -272,6 +328,7 @@ void LanTechChip::ask_alice() {
     view_ = View::Alice;
     alice_waiting_ = true;
     alice_text_.clear();
+    const size_t gen = ++alice_gen_;
     // Instructions first: the bridge keeps only the first kBridgeMaxInput characters.
     std::string report =
         "PET LAN TECH jack test. In 2-3 short sentences for a tiny screen, tell " + model::owner_or("the tech") +
@@ -281,7 +338,7 @@ void LanTechChip::ask_alice() {
         report += "- " + c.label + ": " + mark + " " + c.value + "\n";
     }
     report = clip_for_bridge(report);
-    alice_.run([config = config_, report]() { return bridge_ask(config, report); });
+    alice_.run([config = config_, report, gen]() { return std::make_pair(gen, bridge_ask(config, report)); });
     touch();
 }
 
@@ -289,7 +346,7 @@ void LanTechChip::run_speed() {
     speed_running_ = true;
     internet_value_ = checks_[kInternet].value;
     checks_[kInternet].value = internet_value_ + " · speed...";
-    const size_t gen = generation_;
+    const size_t gen = ++speed_gen_;
     results_.run([down = config_.lan_speed_down_url, up = config_.lan_speed_up_url, gen]() {
         Result r;
         r.kind = Result::Kind::Speed;
@@ -307,26 +364,45 @@ bool LanTechChip::can_try_static() const {
            checks_[kLink].state != State::Fail && checks_[kDhcp].state == State::Fail;
 }
 
+void LanTechChip::cancel_static() {
+    if (static_cancel_) {
+        static_cancel_->store(true);
+        static_cancel_.reset();
+    }
+}
+
 void LanTechChip::try_static() {
     if (!can_try_static()) return;
     static_running_ = true;
     status_ = "trying static addresses...";
-    results_.run([iface = iface_, candidates = config_.lan_static, gen = generation_]() {
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    static_cancel_ = cancel;
+    results_.run([iface = iface_, candidates = config_.lan_static, gen = generation_, cancel]() {
         Result r;
         r.kind = Result::Kind::Static;
+        r.iface = iface;
         r.generation = gen;
         std::string last_error;
         for (const auto& candidate : candidates) {
+            if (cancel->load()) break;
             const auto bar = candidate.find('|');
             const std::string cidr = candidate.substr(0, bar);
             const std::string gw = bar == std::string::npos ? "" : candidate.substr(bar + 1);
             last_error = platform::lan::add_static(iface, cidr, gw);
             if (!last_error.empty()) break;  // usually "not root": no point trying the rest
+            if (cancel->load()) {
+                platform::lan::remove_static(iface, cidr, gw);
+                break;
+            }
             // Does anything answer there? The gateway (DNS or web port), else a ping.
             const bool answers = !gw.empty() &&
                                  (platform::net::probe_tcp(gw, 53, 800).state != platform::net::ProbeState::Offline ||
                                   platform::net::probe_tcp(gw, 80, 800).state != platform::net::ProbeState::Offline ||
                                   platform::lan::ping_ms(gw, 1) >= 0);
+            if (cancel->load()) {
+                platform::lan::remove_static(iface, cidr, gw);
+                break;
+            }
             if (answers) {
                 r.text = cidr;
                 r.extra = gw;
@@ -348,13 +424,26 @@ void LanTechChip::drop_static() {
     static_gw_.clear();
 }
 
+void LanTechChip::drop_static_async() {
+    if (static_cidr_.empty()) return;
+    std::string iface = iface_;
+    std::string cidr = std::move(static_cidr_);
+    std::string gw = std::move(static_gw_);
+    static_cidr_.clear();
+    static_gw_.clear();
+    std::thread([iface = std::move(iface), cidr = std::move(cidr), gw = std::move(gw)]() {
+        platform::lan::remove_static(iface, cidr, gw);
+    }).detach();
+}
+
 void LanTechChip::probe_device(const Device& device) {
     detail_ = device;
     view_ = View::Device;
     probing_ = true;
     detail_ping_ms_ = -1;
     detail_open_.clear();
-    results_.run([ip = device.ip, gen = generation_]() {
+    const size_t gen = ++detail_gen_;
+    results_.run([ip = device.ip, gen]() {
         Result r;
         r.kind = Result::Kind::Detail;
         r.generation = gen;
@@ -404,8 +493,10 @@ void LanTechChip::save_report() {
     char stamp[32];
     char when[32];
     const std::time_t now = std::time(nullptr);
-    std::strftime(stamp, sizeof(stamp), "%Y-%m-%d-%H%M", std::localtime(&now));
-    std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M", std::localtime(&now));
+    std::tm tm_now{};
+    localtime_r(&now, &tm_now);
+    std::strftime(stamp, sizeof(stamp), "%Y-%m-%d-%H%M", &tm_now);
+    std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M", &tm_now);
     const std::string dir = platform::proc::expand_home(config_.lan_report_dir);
     const std::string path = dir + "/lan-" + stamp + "-" + (iface_.empty() ? "net" : iface_) + ".txt";
     std::error_code ec;
@@ -453,7 +544,7 @@ bool LanTechChip::handle_key(Key key) {
     } else if (view_ == View::Alice && key == Key::Enter) {
         view_ = View::Test;
         touch();
-    } else if (view_ == View::Test && key == Key::Enter && !running_) {
+    } else if (view_ == View::Test && key == Key::Enter && !running_ && !static_running_) {
         run_tests();
     }
     return true;
@@ -466,7 +557,7 @@ void LanTechChip::handle_char(const std::string& utf8) {
             sweep();
         } else if (view_ == View::Device) {
             if (!probing_) probe_device(detail_);
-        } else if (!running_) {
+        } else if (!running_ && !static_running_) {
             run_tests();
         }
     } else if (c == 'd' && !running_) {
@@ -489,30 +580,30 @@ void LanTechChip::handle_char(const std::string& utf8) {
 void LanTechChip::tick(uint32_t) {
     Result r;
     while (results_.poll(r)) {
-        if (r.kind == Result::Kind::Static) {
+        switch (r.kind) {
+        case Result::Kind::Static:
             static_running_ = false;
             if (!r.text.empty()) {
+                if (!active_ || r.generation != generation_) {
+                    std::thread([iface = r.iface, cidr = r.text, gw = r.extra]() {
+                        platform::lan::remove_static(iface, cidr, gw);
+                    }).detach();
+                    break;
+                }
                 static_cidr_ = r.text;
                 static_gw_ = r.extra;
                 status_ = "static " + static_cidr_ + " works: the network is there, DHCP isn't";
-                if (r.generation == generation_) run_tests();
-                status_ = "testing with static " + static_cidr_;
-            } else {
+                if (r.generation == generation_) {
+                    run_tests(true);
+                    status_ = "testing with static " + static_cidr_;
+                }
+            } else if (r.generation == generation_) {
                 status_ = r.extra;
             }
             touch();
-            continue;
-        }
-        if (r.generation != generation_) {
-            // A sweep or speed test that outlived a re-test: stale, but over.
-            if (r.kind == Result::Kind::Sweep) sweeping_ = false;
-            if (r.kind == Result::Kind::Speed) speed_running_ = false;
-            if (r.kind == Result::Kind::Detail) probing_ = false;
-            touch();
-            continue;
-        }
-        switch (r.kind) {
+            break;
         case Result::Kind::Test:
+            if (r.generation != generation_) break;
             iface_ = r.iface;
             own_ip_ = r.own_ip;
             gateway_ = r.extra;
@@ -523,6 +614,7 @@ void LanTechChip::tick(uint32_t) {
             finish();
             break;
         case Result::Kind::Sweep:
+            if (r.generation != sweep_gen_) break;
             devices_ = std::move(r.devices);
             baseline_ = r.baseline;
             sweeping_ = false;
@@ -530,12 +622,14 @@ void LanTechChip::tick(uint32_t) {
             touch();
             break;
         case Result::Kind::Speed:
+            if (r.generation != speed_gen_) break;
             speed_running_ = false;
             checks_[kInternet].value = internet_value_ + " · " + speed_text(r.down, r.up);
             if (r.down >= 0 && r.down < 5) checks_[kInternet].state = State::Warn;
             touch();
             break;
         case Result::Kind::Detail:
+            if (r.generation != detail_gen_) break;
             if (r.own_ip == detail_.ip) {
                 probing_ = false;
                 detail_ping_ms_ = r.ping_ms;
@@ -543,12 +637,12 @@ void LanTechChip::tick(uint32_t) {
                 touch();
             }
             break;
-        case Result::Kind::Static:
-            break;
         }
     }
-    BridgeReply reply;
-    while (alice_.poll(reply)) on_alice_reply(reply);
+    std::pair<size_t, BridgeReply> reply;
+    while (alice_.poll(reply)) {
+        if (reply.first == alice_gen_) on_alice_reply(reply.second);
+    }
 }
 
 void LanTechChip::on_alice_reply(const BridgeReply& reply) {

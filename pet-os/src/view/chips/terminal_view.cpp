@@ -40,27 +40,61 @@ TerminalView::TerminalView(lv_obj_t* root, const AliceFonts& fonts) : fonts_(fon
     ask_ = layer(frame_.body, 0, 0, 320, 139);
 }
 
+TerminalView::~TerminalView() {
+    if (frame_.screen && lv_is_initialized()) {
+        lv_obj_delete(frame_.screen);
+    }
+}
+
+void TerminalView::set_title(const std::string& value) {
+    if (!rendered_ || title_ != value) {
+        title_ = value;
+        lv_label_set_text(frame_.title, title_.c_str());
+    }
+}
+
+void TerminalView::set_tag(const std::string& value, uint32_t color) {
+    if (!rendered_ || tag_ != value) {
+        tag_ = value;
+        lv_label_set_text(frame_.tag, tag_.c_str());
+        lv_obj_align(frame_.tag, LV_ALIGN_TOP_RIGHT, -6, 2);
+    }
+    if (!rendered_ || tag_color_ != color) {
+        tag_color_ = color;
+        lv_obj_set_style_text_color(frame_.tag, lv_color_hex(tag_color_), 0);
+    }
+}
+
+void TerminalView::set_footer(const std::string& value) {
+    if (!rendered_ || footer_ != value) {
+        footer_ = value;
+        lv_label_set_text(frame_.footer, footer_.c_str());
+    }
+}
+
 void TerminalView::render(const viewmodel::ChipModule& chip) {
     const auto& term = static_cast<const TerminalChip&>(chip);
-    set_visible(hosts_, term.mode() == TerminalChip::Mode::Hosts);
-    set_visible(shell_, term.mode() == TerminalChip::Mode::Shell);
-    set_visible(ask_, term.mode() == TerminalChip::Mode::Ask);
-    lv_obj_set_style_text_color(frame_.tag, lv_color_hex(kTermTheme.text), 0);
+    if (!rendered_ || mode_ != term.mode()) {
+        mode_ = term.mode();
+        set_visible(hosts_, mode_ == TerminalChip::Mode::Hosts);
+        set_visible(shell_, mode_ == TerminalChip::Mode::Shell);
+        set_visible(ask_, mode_ == TerminalChip::Mode::Ask);
+    }
     switch (term.mode()) {
     case TerminalChip::Mode::Hosts: render_hosts(term); break;
     case TerminalChip::Mode::Shell: render_shell(term); break;
     case TerminalChip::Mode::Ask: render_ask(term); break;
     }
-    lv_obj_align(frame_.tag, LV_ALIGN_TOP_RIGHT, -6, 2);
+    rendered_ = true;
 }
 
 void TerminalView::render_hosts(const TerminalChip& term) {
-    lv_label_set_text(frame_.title, "TERMINAL · HOSTS");
-    lv_label_set_text(frame_.footer, ("[↵]connect [A]ask " + model::navi_name() + " [D]hang up [R]check").c_str());
+    set_title("TERMINAL · HOSTS");
+    set_footer("[↵]connect [A]ask " + clip_cols(model::navi_name(), 6) + " [D]hang up [R]check");
     const auto& hosts = term.hosts();
     size_t up = 0;
     for (const auto& h : hosts) up += h.reach == TerminalChip::Reach::Up ? 1 : 0;
-    lv_label_set_text_fmt(frame_.tag, "%zu/%zu up", up, hosts.size());
+    set_tag(std::to_string(up) + "/" + std::to_string(hosts.size()) + " up", kTermTheme.text);
 
     lv_obj_clean(hosts_);
     if (hosts.empty()) {
@@ -93,17 +127,30 @@ void TerminalView::render_hosts(const TerminalChip& term) {
 void TerminalView::render_shell(const TerminalChip& term) {
     const auto* host = term.current_host();
     const auto* session = term.session();
-    lv_label_set_text(frame_.title, host ? clip_cols(host->target, 32).c_str() : "shell");
-    lv_label_set_text_fmt(frame_.tag, "%zux%zu", TerminalChip::kCols, TerminalChip::kRows);
-    lv_label_set_text(frame_.footer, "[hold ESC]hosts [Ctrl+C]stop [Tab]complete");
+    set_title(host ? clip_cols(host->target, 32) : "shell");
+    set_tag(std::to_string(TerminalChip::kCols) + "x" + std::to_string(TerminalChip::kRows), kTermTheme.text);
+    set_footer("[hold ESC]hosts [Ctrl+C]stop [Tab]complete");
     if (!session) return;
     for (size_t r = 0; r < rows_.size(); ++r) {
-        lv_label_set_text(rows_[r], session->screen.row_text(r).c_str());
+        const std::string line = session->screen.row_text(r);
+        if (!shell_rendered_ || row_text_[r] != line) {
+            row_text_[r] = line;
+            lv_label_set_text(rows_[r], row_text_[r].c_str());
+        }
     }
     const bool show = session->screen.cursor_visible() && !session->ended && term.cursor_blink_on();
-    set_visible(cursor_, show);
-    lv_obj_set_pos(cursor_, 4 + static_cast<int>(session->screen.cursor_col()) * kGlyphW,
-                   3 + static_cast<int>(session->screen.cursor_row()) * kLineH);
+    const int cx = 4 + static_cast<int>(session->screen.cursor_col()) * kGlyphW;
+    const int cy = 3 + static_cast<int>(session->screen.cursor_row()) * kLineH;
+    if (!shell_rendered_ || cursor_shown_ != show) {
+        cursor_shown_ = show;
+        set_visible(cursor_, show);
+    }
+    if (!shell_rendered_ || cursor_x_ != cx || cursor_y_ != cy) {
+        cursor_x_ = cx;
+        cursor_y_ = cy;
+        lv_obj_set_pos(cursor_, cx, cy);
+    }
+    shell_rendered_ = true;
 }
 
 void TerminalView::render_ask(const TerminalChip& term) {
@@ -111,14 +158,15 @@ void TerminalView::render_ask(const TerminalChip& term) {
     // a dark green-edged box, then small pills; footer says nothing runs by itself.
     const auto* host = term.current_host();
     const auto state = term.ask_state();
-    lv_label_set_text(frame_.title, ("ASK " + model::navi_exe().substr(0, model::navi_exe().size() - 4) + " · " + clip_cols(host ? host->label : "?", 28)).c_str());
+    const std::string exe = model::navi_exe();
+    const std::string navi = exe.size() > 4 ? exe.substr(0, exe.size() - 4) : exe;
+    set_title(clip_cols("ASK " + navi + " · " + (host ? host->label : "?"), 33));
     const char* tag = state == TerminalChip::AskState::Typing    ? "ask"
                       : state == TerminalChip::AskState::Waiting ? "thinking"
                       : state == TerminalChip::AskState::Error   ? "error"
                                                                  : "suggest";
-    lv_label_set_text(frame_.tag, tag);
-    lv_obj_set_style_text_color(frame_.tag, lv_color_hex(state == TerminalChip::AskState::Error ? kAskRed : kYellow), 0);
-    lv_label_set_text(frame_.footer, "nothing runs until you press Enter");
+    set_tag(tag, state == TerminalChip::AskState::Error ? kAskRed : kYellow);
+    std::string footer = "nothing runs until you press Enter";
     lv_obj_clean(ask_);
 
     constexpr int kLeft = 8;
@@ -156,14 +204,14 @@ void TerminalView::render_ask(const TerminalChip& term) {
         static const char* kDots[] = {"", ".", "..", "..."};
         const int y = wrap_label(question, kWhite, kTop);
         wrap_label(model::navi_name() + " is thinking" + kDots[term.thinking_dots() & 3], kAskPink, y + 3);
-        lv_label_set_text(frame_.footer, "[ESC]cancel");
+        footer = "[ESC]cancel";
         break;
     }
     case TerminalChip::AskState::Error: {
         int y = wrap_label(question, kWhite, kTop);
         y = wrap_label(model::navi_name() + ": " + clip_cols(term.ask_error(), 79), kAskRed, y + 3);
         pill("ESC Back", kLeft, y + 5, false);
-        lv_label_set_text(frame_.footer, "[ESC]back");
+        footer = "[ESC]back";
         break;
     }
     case TerminalChip::AskState::Suggestion: {
@@ -196,11 +244,12 @@ void TerminalView::render_ask(const TerminalChip& term) {
         } else {
             // Too long to show whole: it can only be typed into the shell and read there.
             pill("ESC No", pill("E Type it", kLeft, py, true), py, false);
-            lv_label_set_text(frame_.footer, "too long to show: E types it, you run it");
+            footer = "too long to show: E types it, you run it";
         }
         break;
     }
     }
+    set_footer(footer);
 }
 
 } // namespace view

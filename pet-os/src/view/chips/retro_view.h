@@ -15,6 +15,7 @@ namespace view {
 class RetroView : public ChipView {
 public:
     RetroView(lv_obj_t* root, const AliceFonts& fonts);
+    ~RetroView() override;
     lv_obj_t* screen() const override { return frame_.screen; }
     void render(const viewmodel::ChipModule& chip) override;
 

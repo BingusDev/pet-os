@@ -5,6 +5,8 @@
 #include "model/pet_config.h"
 
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -31,10 +33,27 @@ std::string lowercase(std::string value) {
     return value;
 }
 
+bool parse_bool(const std::string& value, bool fallback) {
+    const std::string v = lowercase(value);
+    if (v == "1" || v == "true" || v == "yes" || v == "on") return true;
+    if (v == "0" || v == "false" || v == "no" || v == "off") return false;
+    return fallback;
+}
+
 int to_int(const std::string& value, int fallback) {
+    if (value.empty()) return fallback;
+    errno = 0;
     char* end = nullptr;
     const long parsed = std::strtol(value.c_str(), &end, 10);
-    return (end && *end == '\0' && !value.empty()) ? static_cast<int>(parsed) : fallback;
+    if (errno == ERANGE || !end || *end != '\0' || parsed < INT_MIN || parsed > INT_MAX) {
+        return fallback;
+    }
+    return static_cast<int>(parsed);
+}
+
+int to_port(const std::string& value, int fallback, int max_port = 65535) {
+    const int parsed = to_int(value, -1);
+    return (parsed >= 1 && parsed <= max_port) ? parsed : fallback;
 }
 
 // "<name>|<address>|<probe>"
@@ -57,8 +76,8 @@ bool parse_host(const std::string& value, HostConfig& host) {
     }
     if (probe.rfind("tcp:", 0) == 0) {
         host.probe = ProbeKind::Tcp;
-        host.port = to_int(probe.substr(4), -1);
-        return host.port > 0 && host.port < 65536;
+        host.port = to_port(probe.substr(4), -1);
+        return host.port > 0;
     }
     return false;
 }
@@ -79,19 +98,20 @@ bool parse_bookmark(const std::string& value, SshBookmark& out) {
     out.label = parts[0];
     out.target = parts[1];
     out.note = parts.size() > 2 ? parts[2] : "";
-    out.port = parts.size() > 3 ? to_int(parts[3], 0) : 0;
+    if (parts.size() > 3 && !parts[3].empty()) {
+        const int port = to_port(parts[3], -1);
+        if (port < 1) return false;
+        out.port = port;
+    } else {
+        out.port = 0;
+    }
     return true;
 }
 
-} // namespace
-
-std::string HostConfig::probe_label() const {
-    return probe == ProbeKind::Ps5 ? "ps5 discovery" : "tcp:" + std::to_string(port);
-}
-
-PetConfig parse_pet_config(const std::string& text, std::vector<std::string>* warnings) {
-    PetConfig config;
-    bool operator_set = false;
+void parse_pet_config_into(const std::string& text,
+                           PetConfig& config,
+                           bool& operator_set,
+                           std::vector<std::string>* warnings) {
     std::istringstream input(text);
     std::string section;
     std::string line;
@@ -141,7 +161,7 @@ PetConfig parse_pet_config(const std::string& text, std::vector<std::string>* wa
             else if (key == "backlight") config.backlight = value;
             else if (key == "dim_after_s") config.dim_after_s = to_int(value, config.dim_after_s);
             else if (key == "dim_percent") config.dim_percent = to_int(value, config.dim_percent);
-            else if (key == "profiles") config.power_profiles = value == "on" || value == "1" || value == "true";
+            else if (key == "profiles") config.power_profiles = parse_bool(value, config.power_profiles);
         } else if (section == "voice") {
             if (key == "record_cmd") config.voice_record_cmd = value;
             else if (key == "max_s") config.voice_max_s = to_int(value, config.voice_max_s);
@@ -169,7 +189,7 @@ PetConfig parse_pet_config(const std::string& text, std::vector<std::string>* wa
             else if (key == "width") config.jellyfin_width = to_int(value, config.jellyfin_width);
             else if (key == "pc_user") config.jellyfin_pc_user = value;
             else if (key == "pc_password") config.jellyfin_pc_password = value;
-            else if (key == "pc_direct") config.jellyfin_pc_direct = value == "on" || value == "true" || value == "1" || value == "yes";
+            else if (key == "pc_direct") config.jellyfin_pc_direct = parse_bool(value, config.jellyfin_pc_direct);
         } else if (section == "clock") {
             if (key == "set") config.clock_set = value;
         } else if (section == "romm") {
@@ -178,7 +198,7 @@ PetConfig parse_pet_config(const std::string& text, std::vector<std::string>* wa
         } else if (section == "retro") {
             if (key == "player") config.retro_player = value;
             else if (key == "dir") config.retro_dir = value;
-            else if (key == "sync_saves") config.retro_sync_saves = value == "on" || value == "1" || value == "true";
+            else if (key == "sync_saves") config.retro_sync_saves = parse_bool(value, config.retro_sync_saves);
             else if (key == "systems") {
                 // RomM platform slugs, in tab order (comma or space separated).
                 config.retro_systems.clear();
@@ -199,7 +219,7 @@ PetConfig parse_pet_config(const std::string& text, std::vector<std::string>* wa
             else if (key == "dir") config.remote_dir = value;
         } else if (section == "lantech") {
             if (key == "interface") config.lan_interface = value;
-            else if (key == "speed_test") config.lan_speed_test = value == "on" || value == "1" || value == "true";
+            else if (key == "speed_test") config.lan_speed_test = parse_bool(value, config.lan_speed_test);
             else if (key == "speed_down_url") config.lan_speed_down_url = value;
             else if (key == "speed_up_url") config.lan_speed_up_url = value;
             else if (key == "report_dir") config.lan_report_dir = value;
@@ -211,11 +231,19 @@ PetConfig parse_pet_config(const std::string& text, std::vector<std::string>* wa
                 config.lan_static.push_back(value);
             }
         } else if (section == "jackin") {
+            const auto set_port = [&](int& field, int max_port) {
+                const int port = to_port(value, -1, max_port);
+                if (port > 0) {
+                    field = port;
+                } else if (warnings) {
+                    warnings->push_back("bad jackin " + key + " line " + std::to_string(line_number) + ": " + value);
+                }
+            };
             if (key == "listen") config.jack_listen = value;
-            else if (key == "port") config.jack_port = std::atoi(value.c_str());
-            else if (key == "tunnel_port") config.jack_tunnel_port = std::atoi(value.c_str());
-            else if (key == "media_port") config.jack_media_port = std::atoi(value.c_str());
-            else if (key == "proxy_port") config.jack_proxy_port = std::atoi(value.c_str());
+            else if (key == "port") set_port(config.jack_port, 65535);
+            else if (key == "tunnel_port") set_port(config.jack_tunnel_port, 65535);
+            else if (key == "media_port") set_port(config.jack_media_port, 65534);
+            else if (key == "proxy_port") set_port(config.jack_proxy_port, 65535);
             else if (key == "gadget_up") config.jack_gadget_up = value;
             else if (key == "gadget_down") config.jack_gadget_down = value;
             else if ((key == "operator" || key == "owner") && !value.empty()) {
@@ -223,11 +251,23 @@ PetConfig parse_pet_config(const std::string& text, std::vector<std::string>* wa
                 operator_set = true;
             }
             else if (key == "state_dir" && !value.empty()) config.jack_state_dir = value;
-            else if (key == "reports") config.jack_reports = !(value == "off" || value == "false" || value == "0" || value == "no");
-            else if (key == "ask_on_pet") config.jack_pc_ask = value == "on" || value == "true" || value == "1" || value == "yes";
+            else if (key == "reports") config.jack_reports = parse_bool(value, config.jack_reports);
+            else if (key == "ask_on_pet") config.jack_pc_ask = parse_bool(value, config.jack_pc_ask);
             else if (key == "pc_control") {}  // rev27/rev28 key: [K] is no longer asked for unless ask_on_pet=on
         }
     }
+}
+
+} // namespace
+
+std::string HostConfig::probe_label() const {
+    return probe == ProbeKind::Ps5 ? "ps5 discovery" : "tcp:" + std::to_string(port);
+}
+
+PetConfig parse_pet_config(const std::string& text, std::vector<std::string>* warnings) {
+    PetConfig config;
+    bool operator_set = false;
+    parse_pet_config_into(text, config, operator_set, warnings);
     if (!operator_set && !config.navi_owner.empty()) config.jack_operator = config.navi_owner;
     return config;
 }
@@ -237,13 +277,22 @@ bool load_pet_config(const std::string& path, PetConfig& out, std::vector<std::s
     if (!file) {
         return false;
     }
-    std::stringstream buffer;
-    buffer << file.rdbuf();
+    PetConfig config;
+    bool operator_set = false;
+    std::stringstream main_buf;
+    main_buf << file.rdbuf();
+    parse_pet_config_into(main_buf.str(), config, operator_set, warnings);
     // Personal settings live next to it in <name>.local.conf (not packaged, not
-    // in git): read after the main file, so its values win and its host= lines add on.
+    // in git): read after the main file in a fresh pass so keys before its first
+    // [section] do not inherit the last section of the main file.
     std::ifstream local(local_config_path(path));
-    if (local) buffer << "\n" << local.rdbuf();
-    out = parse_pet_config(buffer.str(), warnings);
+    if (local) {
+        std::stringstream local_buf;
+        local_buf << local.rdbuf();
+        parse_pet_config_into(local_buf.str(), config, operator_set, warnings);
+    }
+    if (!operator_set && !config.navi_owner.empty()) config.jack_operator = config.navi_owner;
+    out = std::move(config);
     return true;
 }
 

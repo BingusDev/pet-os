@@ -23,6 +23,10 @@
 #include <set>
 #include <thread>
 
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
 #ifndef SOCK_CLOEXEC
 // macOS (desktop builds): no SOCK_CLOEXEC/SOCK_NONBLOCK flags or accept4().
 #define SOCK_CLOEXEC 0x10000000
@@ -49,7 +53,9 @@ namespace {
 
 void set_nonblocking(int fd, bool on) {
     const int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, on ? flags | O_NONBLOCK : flags & ~O_NONBLOCK);
+    if (flags >= 0) {
+        fcntl(fd, F_SETFL, on ? flags | O_NONBLOCK : flags & ~O_NONBLOCK);
+    }
 }
 
 // Returns a listening socket or -1 (error in `error`).
@@ -77,16 +83,22 @@ int open_listener(const std::string& address, int port, std::string& error) {
     return fd;
 }
 
-// Waits up to `timeout_ms` for `fd` to be readable; false on timeout or `stop`.
+// Waits up to `timeout_ms` (< 0 for infinite) for `fd` to be readable; false on timeout or `stop`.
 bool wait_readable(int fd, int timeout_ms, const std::atomic<bool>& stop) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    const bool infinite = timeout_ms < 0;
+    const auto deadline = infinite ? std::chrono::steady_clock::time_point{}
+                                   : std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (!stop) {
+        int slice = 100;
+        if (!infinite) {
+            const int left = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count());
+            if (left <= 0) return false;
+            if (left < slice) slice = left;
+        }
         pollfd p{fd, POLLIN, 0};
-        const int left = static_cast<int>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count());
-        if (left <= 0) return false;
-        const int r = ::poll(&p, 1, left < 200 ? left : 200);
-        if (r > 0) return true;
+        const int r = ::poll(&p, 1, slice);
+        if (r > 0) return !stop;
         if (r < 0 && errno != EINTR) return false;
     }
     return false;
@@ -99,11 +111,16 @@ bool send_all(int fd, const char* data, size_t size) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 pollfd p{fd, POLLOUT, 0};
-                if (::poll(&p, 1, 2000) <= 0) return false;
+                int r;
+                do {
+                    r = ::poll(&p, 1, 2000);
+                } while (r < 0 && errno == EINTR);
+                if (r <= 0) return false;
                 continue;
             }
             return false;
         }
+        if (n == 0) return false;
         data += n;
         size -= static_cast<size_t>(n);
     }
@@ -124,12 +141,15 @@ std::string LineServer::listen(const std::string& address, int port) {
 }
 
 void LineServer::close() {
-    drop_client();
+    drop_client_internal(false);
     if (listen_fd_ >= 0) ::close(listen_fd_);
     listen_fd_ = -1;
 }
 
-void LineServer::drop_client() {
+void LineServer::drop_client() { drop_client_internal(false); }
+
+void LineServer::drop_client_internal(bool notify) {
+    const bool had_client = client_fd_ >= 0;
     if (client_fd_ >= 0) {
         ::shutdown(client_fd_, SHUT_RDWR);
         ::close(client_fd_);
@@ -137,6 +157,7 @@ void LineServer::drop_client() {
     client_fd_ = -1;
     buffer_.clear();
     out_.clear();
+    pending_disconnect_ = notify && had_client;
 }
 
 LineServer::Poll LineServer::poll() {
@@ -146,43 +167,67 @@ LineServer::Poll LineServer::poll() {
         const int fd = accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
         if (fd < 0) break;
         // Newest wins (the app relaunched elevated, or was reopened).
-        drop_client();
+        drop_client_internal(false);
         client_fd_ = fd;
         const int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
         out.connected = true;
     }
-    if (client_fd_ < 0) return out;
+    if (client_fd_ < 0) {
+        if (pending_disconnect_) {
+            pending_disconnect_ = false;
+            out.disconnected = true;
+        }
+        return out;
+    }
+    const bool connected_was = out.connected;
     if (!out_.empty() && !flush_some()) {
-        out.disconnected = !out.connected;
+        pending_disconnect_ = false;
+        out.disconnected = !connected_was;
         out.connected = false;
         return out;
     }
+    auto extract_lines = [&](size_t scan_from) {
+        size_t start = 0;
+        size_t search = scan_from;
+        for (size_t nl; (nl = buffer_.find('\n', search)) != std::string::npos; start = nl + 1, search = start) {
+            std::string line = buffer_.substr(start, nl - start);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty()) out.lines.push_back(std::move(line));
+        }
+        if (start > 0) buffer_.erase(0, start);
+    };
     char chunk[4096];
     for (;;) {
         const ssize_t n = ::recv(client_fd_, chunk, sizeof(chunk), 0);
         if (n > 0) {
+            const size_t prev_size = buffer_.size();
             buffer_.append(chunk, static_cast<size_t>(n));
+            extract_lines(prev_size);
+            if (buffer_.size() > kMaxLine) {
+                drop_client_internal(false);
+                out.connected = false;
+                out.disconnected = !connected_was;
+                return out;
+            }
             continue;
         }
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
         if (n < 0 && errno == EINTR) continue;
-        drop_client();  // closed or failed
-        out.disconnected = !out.connected;
+        if (n == 0) {
+            extract_lines(0);
+        }
+        drop_client_internal(false);  // closed or failed
+        out.disconnected = !connected_was;
         out.connected = false;
         return out;
     }
-    size_t start = 0;
-    for (size_t nl; (nl = buffer_.find('\n', start)) != std::string::npos; start = nl + 1) {
-        std::string line = buffer_.substr(start, nl - start);
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (!line.empty()) out.lines.push_back(std::move(line));
-    }
-    buffer_.erase(0, start);
+    extract_lines(0);
     if (buffer_.size() > kMaxLine) {
-        drop_client();
-        out.disconnected = true;
+        drop_client_internal(false);
+        out.connected = false;
+        out.disconnected = !connected_was;
     }
     return out;
 }
@@ -197,7 +242,7 @@ bool LineServer::send(const std::string& line, bool droppable) {
     out_.push_back('\n');
     if (!flush_some()) return false;
     if (out_.size() > kMaxBacklog) {
-        drop_client();
+        drop_client_internal(true);
         return false;
     }
     return true;
@@ -214,7 +259,7 @@ bool LineServer::flush_some() {
         }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return true;
-        drop_client();
+        drop_client_internal(true);
         return false;
     }
     return client_fd_ >= 0;
@@ -230,7 +275,9 @@ void LineServer::flush(int timeout_ms) {
             std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count());
         if (left <= 0) return;
         pollfd p{client_fd_, POLLOUT, 0};
-        if (::poll(&p, 1, left) <= 0) return;
+        const int r = ::poll(&p, 1, left);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return;
     }
 }
 
@@ -240,6 +287,8 @@ struct Relay::State {
     std::atomic<bool> stop{false};
     int proxy_fd{-1};
     int tunnel_fd{-1};
+    std::thread tunnel_thread;
+    std::thread proxy_thread;
     OpenFn open;
     std::mutex mutex;
     std::condition_variable cv;
@@ -247,7 +296,6 @@ struct Relay::State {
     std::set<int> fds;           // every open piped socket, shut down on stop
     int next_id{1};
     std::atomic<int> active{0};
-    std::atomic<int> threads{0};
 
     void track(int fd) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -266,18 +314,30 @@ namespace {
 
 void pipe_both(int a, int b, const std::atomic<bool>& stop) {
     char buf[16384];
-    for (;;) {
+    bool open[2] = {true, true};
+    while (open[0] || open[1]) {
         if (stop) return;
-        pollfd p[2] = {{a, POLLIN, 0}, {b, POLLIN, 0}};
+        pollfd p[2] = {
+            {open[0] ? a : -1, POLLIN, 0},
+            {open[1] ? b : -1, POLLIN, 0},
+        };
         const int r = ::poll(p, 2, 500);
         if (r < 0 && errno != EINTR) return;
         if (r <= 0) continue;
         for (int i = 0; i < 2; ++i) {
-            if (!(p[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            if (!open[i] || !(p[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
             const int from = i == 0 ? a : b;
             const int to = i == 0 ? b : a;
             const ssize_t n = ::recv(from, buf, sizeof(buf), 0);
-            if (n <= 0) return;
+            if (n < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                return;
+            }
+            if (n == 0) {
+                ::shutdown(to, SHUT_WR);
+                open[i] = false;
+                continue;
+            }
             if (!send_all(to, buf, static_cast<size_t>(n))) return;
         }
     }
@@ -334,42 +394,74 @@ std::string Relay::start(const std::string& proxy_address, int proxy_port, const
     state_ = state;
 
     // Tunnels dialled back by the PC: "tunnel <id>\n" (or "tunnel <id> fail\n").
-    std::thread([state]() {
-        while (wait_readable(state->tunnel_fd, 1 << 30, state->stop)) {
-            const int fd = accept4(state->tunnel_fd, nullptr, nullptr, SOCK_CLOEXEC);
+    // The raw `s` pointer stays valid because stop() always joins tunnel_thread.
+    State* s = state.get();
+    std::weak_ptr<State> weak_state = state;
+    state->tunnel_thread = std::thread([s, weak_state]() {
+        while (wait_readable(s->tunnel_fd, -1, s->stop)) {
+            const int fd = accept4(s->tunnel_fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
             if (fd < 0) continue;
-            std::string line;
-            char c;
-            while (line.size() < 64 && wait_readable(fd, 3000, state->stop) && ::recv(fd, &c, 1, 0) == 1 && c != '\n') {
-                line += c;
-            }
-            int id = 0;
-            const bool failed = line.find("fail") != std::string::npos;
-            if (line.rfind("tunnel ", 0) == 0) id = std::atoi(line.c_str() + 7);
-            std::lock_guard<std::mutex> lock(state->mutex);
-            auto it = state->pending.find(id);
-            if (it == state->pending.end() || it->second != -1 || failed) {
-                if (it != state->pending.end() && it->second == -1) it->second = -2;
+            auto owned = weak_state.lock();
+            if (!owned || s->stop) {
                 ::close(fd);
-            } else {
-                it->second = fd;
+                break;
             }
-            state->cv.notify_all();
+            // Dispatch the handshake read off the accept thread so a slow peer never blocks accept or stop().
+            std::thread([state = std::move(owned), fd]() {
+                state->track(fd);
+                std::string line;
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                char c = 0;
+                while (line.size() < 64 && !state->stop) {
+                    const int left = static_cast<int>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count());
+                    if (left <= 0 || !wait_readable(fd, left, state->stop)) break;
+                    const ssize_t n = ::recv(fd, &c, 1, 0);
+                    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+                    if (n != 1 || c == '\n') break;
+                    line += c;
+                }
+                int id = 0;
+                const bool failed = line.find("fail") != std::string::npos;
+                if (line.rfind("tunnel ", 0) == 0) id = std::atoi(line.c_str() + 7);
+                bool handed_off = false;
+                {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    auto it = state->pending.find(id);
+                    if (it == state->pending.end() || it->second != -1 || failed || state->stop) {
+                        if (it != state->pending.end() && it->second == -1) it->second = -2;
+                    } else {
+                        it->second = fd;
+                        handed_off = true;
+                    }
+                    state->cv.notify_all();
+                }
+                if (!handed_off) state->untrack_close(fd);
+            }).detach();
         }
-    }).detach();
+    });
 
     // Proxy clients on the PET.
-    std::thread([state]() {
-        while (wait_readable(state->proxy_fd, 1 << 30, state->stop)) {
-            const int client = accept4(state->proxy_fd, nullptr, nullptr, SOCK_CLOEXEC);
+    state->proxy_thread = std::thread([s, weak_state]() {
+        while (wait_readable(s->proxy_fd, -1, s->stop)) {
+            const int client = accept4(s->proxy_fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
             if (client < 0) continue;
-            std::thread([state, client]() {
+            auto owned = weak_state.lock();
+            if (!owned || s->stop) {
+                ::close(client);
+                break;
+            }
+            std::thread([state = std::move(owned), client]() {
                 state->track(client);
                 std::string head;
                 char buf[4096];
-                while (head.find("\r\n\r\n") == std::string::npos && head.size() < 16384 &&
-                       wait_readable(client, 10000, state->stop)) {
+                const auto head_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                while (head.find("\r\n\r\n") == std::string::npos && head.size() < 16384 && !state->stop) {
+                    const int left = static_cast<int>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(head_deadline - std::chrono::steady_clock::now()).count());
+                    if (left <= 0 || !wait_readable(client, left, state->stop)) break;
                     const ssize_t n = ::recv(client, buf, sizeof(buf), 0);
+                    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
                     if (n <= 0) break;
                     head.append(buf, static_cast<size_t>(n));
                 }
@@ -420,7 +512,7 @@ std::string Relay::start(const std::string& proxy_address, int proxy_port, const
                 state->untrack_close(client);
             }).detach();
         }
-    }).detach();
+    });
     return "";
 }
 
@@ -440,20 +532,26 @@ void Relay::stop() {
         std::lock_guard<std::mutex> lock(state->mutex);
         for (int fd : state->fds) ::shutdown(fd, SHUT_RDWR);
         for (auto& [id, fd] : state->pending) {
-            if (fd >= 0) ::close(fd);
+            if (fd >= 0) {
+                state->fds.erase(fd);
+                ::close(fd);
+            }
             fd = -2;
         }
         state->cv.notify_all();
     }
-    // The accept threads notice `stop` within 200 ms; closing their sockets
-    // now would race with accept(), so shut them down and let the last owner close.
-    ::shutdown(state->proxy_fd, SHUT_RDWR);
-    ::shutdown(state->tunnel_fd, SHUT_RDWR);
-    std::thread([state]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    if (state->proxy_fd >= 0) ::shutdown(state->proxy_fd, SHUT_RDWR);
+    if (state->tunnel_fd >= 0) ::shutdown(state->tunnel_fd, SHUT_RDWR);
+    if (state->tunnel_thread.joinable()) state->tunnel_thread.join();
+    if (state->proxy_thread.joinable()) state->proxy_thread.join();
+    if (state->proxy_fd >= 0) {
         ::close(state->proxy_fd);
+        state->proxy_fd = -1;
+    }
+    if (state->tunnel_fd >= 0) {
         ::close(state->tunnel_fd);
-    }).detach();
+        state->tunnel_fd = -1;
+    }
 }
 
 bool Relay::running() const { return state_ != nullptr; }
@@ -485,20 +583,22 @@ bool base64_decode(const std::string& text, std::string& out) {
 }
 
 namespace {
+std::mutex g_proxy_mutex;
+std::string g_proxy_url;
 std::atomic<bool> g_proxy_active{false};
 } // namespace
 
 bool proxy_active() { return g_proxy_active.load(); }
 
-void set_proxy_env(const std::string& proxy_url) {
-    g_proxy_active = !proxy_url.empty();
-    for (const char* name : {"http_proxy", "https_proxy", "HTTPS_PROXY"}) {
-        if (proxy_url.empty()) ::unsetenv(name);
-        else ::setenv(name, proxy_url.c_str(), 1);
-    }
-    // Tailscale, the USB link and the local network stay direct.
-    if (proxy_url.empty()) ::unsetenv("no_proxy");
-    else ::setenv("no_proxy", "localhost,127.0.0.1,.ts.net,100.64.0.0/10,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16", 1);
+std::string proxy_url() {
+    std::lock_guard<std::mutex> lock(g_proxy_mutex);
+    return g_proxy_url;
+}
+
+void set_proxy_env(const std::string& url) {
+    std::lock_guard<std::mutex> lock(g_proxy_mutex);
+    g_proxy_url = url;
+    g_proxy_active = !url.empty();
 }
 
 } // namespace platform::jack

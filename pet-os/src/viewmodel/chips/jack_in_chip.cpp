@@ -109,6 +109,7 @@ std::string base64_encode(const std::string& in) {
 // Run-length RGB565: (count 1..255, pixel big-endian), the fastest thing to ship over the cable.
 std::string rle_rgb565(const std::vector<uint16_t>& px, size_t from, size_t count) {
     std::string out;
+    out.reserve(count * 3);
     size_t i = 0;
     while (i < count) {
         const uint16_t v = px[from + i];
@@ -123,9 +124,13 @@ std::string rle_rgb565(const std::vector<uint16_t>& px, size_t from, size_t coun
 }
 
 std::string read_file_base64(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) return "";
-    const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const auto end = in.tellg();
+    if (end <= 0) return "";
+    std::string bytes(static_cast<size_t>(end), '\0');
+    in.seekg(0);
+    if (!in.read(bytes.data(), static_cast<std::streamsize>(bytes.size()))) return "";
     return base64_encode(bytes);
 }
 
@@ -218,11 +223,16 @@ JackInChip::~JackInChip() {
     site_.stop();
     relay_.stop();
     if (sharing_) platform::jack::set_proxy_env("");
+    if (usb_want_up_ && !config_.jack_gadget_down.empty()) {
+        std::string out;
+        platform::proc::run_capture(platform::proc::split_command(config_.jack_gadget_down), out, 5000);
+    }
 }
 
 // --- lifecycle -----------------------------------------------------------------
 
 void JackInChip::enter() {
+    active_ = true;
     // Back from a chip the PC opened: the link and USB port never went down.
     if (connected_) {
         view_ = View::Session;
@@ -247,6 +257,7 @@ void JackInChip::enter() {
 void JackInChip::leave() {
     // The PC asked for another chip: the link and the USB port stay up behind it.
     if (connected_ && switching_) return;
+    active_ = false;
     // Leaving the chip ends the session and gives the USB port back.
     if (connected_) jack_out("PET left JACK IN");
     server_.close();
@@ -304,6 +315,7 @@ void JackInChip::on_line(const std::string& line) {
     platform::json::Value msg;
     if (!platform::json::parse(line, msg) || !msg.is_object()) return;
     const std::string t = msg["t"].str();
+    if (t != "hello" && !connected_) return;
     if (t == "hello") {
         reset_session();
         connected_ = true;
@@ -323,8 +335,11 @@ void JackInChip::on_line(const std::string& line) {
         const std::string token = msg["trust"].str();
         const std::string dir = state_dir();
         if (!token.empty() && !dir.empty()) {
-            trusted_ = jack_store::find_trusted(jack_store::load_trusted(dir), token) >= 0;
+            const auto list = jack_store::load_trusted(dir);
+            const int idx = jack_store::find_trusted(list, token);
+            trusted_ = idx >= 0;
             if (trusted_) {
+                trusted_token_ = list[static_cast<size_t>(idx)].token;
                 pc_control_ = true;
                 note("trusted PC: it may open chips and talk to " + model::navi_name());
             } else {
@@ -377,7 +392,12 @@ void JackInChip::on_line(const std::string& line) {
         }
         if (net != sharing_) set_sharing(net);
         input_ok_ = msg["input"].boolean(input_ok_);
-        const std::string mode = msg["mode"].str(full_ ? mode_ : "read");
+        std::string mode = msg["mode"].str();
+        if (mode.empty()) {
+            if (full_ && (!was_full || mode_ == "read")) mode = "full";
+            else if (mode_ == "ask") mode = "ask";
+            else mode = full_ ? "full" : "read";
+        }
         if (mode != mode_) {
             mode_ = mode;
             if (mode_ == "read" && agent_running_) agent_stop("PC switched to Read");
@@ -453,7 +473,7 @@ void JackInChip::on_line(const std::string& line) {
         const std::string out = AliceViewModel::screen_text(first_line(msg["out"].str()));
         if (!out.empty()) note("  " + out, ok ? LogLine::Kind::Note : LogLine::Kind::Fail);
         if (!ok && msg["reason"].str() == "read-only" && id != agent_id_) status_ = "PC is read-only: [F] asks for Full Access";
-        if (agent_running_ && id == agent_id_) {
+        if (agent_running_ && agent_id_ > 0 && id == agent_id_) {
             agent_id_ = 0;
             if (chat_waiting_) {
                 agent_stop("busy");
@@ -464,7 +484,7 @@ void JackInChip::on_line(const std::string& line) {
         }
     } else if (t == "chat" || t == "voice") {
         // Talking to Alice from the PC app: the PET is the one with the bridge.
-        if (!pc_control_ && !trusted_) {
+        if (!pc_control_) {
             // Alice is reached with the PET's own login, so a PC nobody allowed doesn't get her.
             if (pc_wants_.empty()) {
                 pc_wants_ = "control";
@@ -541,6 +561,10 @@ void JackInChip::reset_session() {
     full_ = admin_ = false;
     asked_full_ = asked_admin_ = asked_net_ = false;
     if (sharing_) set_sharing(false);
+    {
+        std::lock_guard<std::mutex> lock(opens_->mutex);
+        opens_->lines.clear();
+    }
     scan_ = Scan{};
     alice_asked_ = false;
     alice_waiting_ = false;
@@ -558,6 +582,7 @@ void JackInChip::reset_session() {
     pc_wants_.clear();
     pc_wants_chip_.clear();
     trusted_ = false;
+    trusted_token_.clear();
     trust_armed_ = false;
     last_visit_ = jack_store::LastVisit{};
     last_noted_ = false;
@@ -600,6 +625,10 @@ void JackInChip::set_sharing(bool on) {
         note("using the PC's internet");
     } else {
         relay_.stop();
+        {
+            std::lock_guard<std::mutex> lock(opens_->mutex);
+            opens_->lines.clear();
+        }
         platform::jack::set_proxy_env("");
         if (sharing_) note("stopped using the PC's internet");
         sharing_ = false;
@@ -657,6 +686,7 @@ void JackInChip::grant_key() {
         pc_control_ = false;
         pc_terminal_ = false;
         inputs_.clear();
+        opening_.clear();
         note("you took chip control back from the PC");
         status_ = "PC can no longer open or drive chips";
         pc_wants_.clear();
@@ -704,15 +734,17 @@ void JackInChip::trust_key() {
     trust_armed_ = false;
     auto list = jack_store::load_trusted(dir);
     if (trusted_) {
-        // Forget every entry for this PC's name; its token stops working at once.
-        list.erase(std::remove_if(list.begin(), list.end(),
-                                  [&](const jack_store::TrustedPc& pc) { return pc.host == host_; }),
-                   list.end());
+        // Forget only this PC's token; other PCs (even with the same host name) stay trusted.
+        const int idx = jack_store::find_trusted(list, trusted_token_);
+        if (idx >= 0) {
+            list.erase(list.begin() + idx);
+        }
         if (!jack_store::save_trusted(dir, list)) {
             status_ = "couldn't save the trusted list";
             return;
         }
         trusted_ = false;
+        trusted_token_.clear();
         send(R"({"t":"trust","token":""})");
         note("you no longer trust this PC");
         status_ = "This PC is no longer trusted";
@@ -724,9 +756,6 @@ void JackInChip::trust_key() {
         status_ = "couldn't make a trust token";
         return;
     }
-    list.erase(std::remove_if(list.begin(), list.end(),
-                              [&](const jack_store::TrustedPc& pc) { return pc.host == host_; }),
-               list.end());
     while (list.size() >= jack_store::kMaxTrusted) list.erase(list.begin());
     list.push_back({token, host_, jack_store::today()});
     if (!jack_store::save_trusted(dir, list)) {
@@ -734,6 +763,7 @@ void JackInChip::trust_key() {
         return;
     }
     trusted_ = true;
+    trusted_token_ = token;
     pc_control_ = true;
     send("{\"t\":\"trust\",\"token\":\"" + token + "\"}");
     note("you trusted this PC: it may open chips and talk to " + model::navi_name() + " every time");
@@ -819,7 +849,7 @@ void JackInChip::ask_alice() {
 
 void JackInChip::on_alice_reply(const BridgeReply& reply) {
     ++alice_generation_;
-    alice_waiting_ = false;
+    alice_waiting_ = chat_waiting_;
     if (!reply.ok) {
         alice_text_ = "(can't reach " + model::navi_name() + ": " + reply.error + ")";
         suggestion_.clear();
@@ -1011,34 +1041,38 @@ void JackInChip::tick(uint32_t elapsed_ms) {
         usb_ok_ = g.code == 0;
         usb_status_ = usb_ok_ ? "USB: drive + network ready" : "USB: " + first_line(g.text.empty() ? "gadget setup failed" : g.text);
         listen_retry_ms_ = 0;
-        try_listen();
+        if (active_ || connected_) try_listen();
         touch();
     }
-    if (!server_.listening()) {
-        listen_retry_ms_ += elapsed_ms;
-        if (listen_retry_ms_ >= 1000) {
-            listen_retry_ms_ = 0;
-            try_listen();
-            if (server_.listening()) touch();
+    if (active_ || connected_) {
+        if (!server_.listening()) {
+            listen_retry_ms_ += elapsed_ms;
+            if (listen_retry_ms_ >= 1000) {
+                listen_retry_ms_ = 0;
+                try_listen();
+                if (server_.listening()) touch();
+            }
         }
-    }
-    check_cable(elapsed_ms);
-    const auto polled = server_.poll();
-    if (polled.connected && !connected_) touch();
-    for (const auto& line : polled.lines) on_line(line);
-    if (polled.disconnected && connected_) {
-        note("the PC went away (unplugged or app closed)", LogLine::Kind::Fail);
-        end_session("the PC went away");
-        reset_session();
-        view_ = view_ == View::Log ? View::Log : View::Waiting;
-        touch();
+        check_cable(elapsed_ms);
+        const auto polled = server_.poll();
+        if (polled.connected && !connected_) touch();
+        for (const auto& line : polled.lines) on_line(line);
+        if (polled.disconnected && connected_) {
+            note("the PC went away (unplugged or app closed)", LogLine::Kind::Fail);
+            end_session("the PC went away");
+            reset_session();
+            view_ = view_ == View::Log ? View::Log : View::Waiting;
+            touch();
+        }
     }
     std::vector<std::string> opens;
     {
         std::lock_guard<std::mutex> lock(opens_->mutex);
         opens.swap(opens_->lines);
     }
-    for (const auto& line : opens) send(line);
+    if (sharing_ && connected_) {
+        for (const auto& line : opens) send(line);
+    }
     std::pair<size_t, BridgeReply> reply;
     while (alice_.poll(reply)) {
         if (reply.first == alice_generation_) on_alice_reply(reply.second);
@@ -1183,10 +1217,7 @@ void JackInChip::split_reply(const std::string& reply, std::string& words, std::
 // it can't be read, or it is too big for one line (the PC then keeps its own art).
 void JackInChip::send_navi() {
     std::string art;
-    std::string picture = model::navi().picture;
-    if (!picture.empty() && picture[0] == '~') {
-        if (const char* home = std::getenv("HOME")) picture = std::string(home) + picture.substr(1);
-    }
+    const std::string picture = platform::proc::expand_home(model::navi().picture);
     if (!picture.empty()) {
         std::error_code ec;
         const auto size = std::filesystem::file_size(picture, ec);
@@ -1245,7 +1276,8 @@ bool JackInChip::wants_frame(uint32_t now_ms) {
 // Sends only the rows that changed since the last frame, in bands of up to 16 rows.
 void JackInChip::offer_frame(const uint8_t* argb, uint32_t stride, int w, int h, const std::string& screen) {
     if (!mirroring() || w <= 0 || h <= 0) return;
-    std::vector<uint16_t> px(static_cast<size_t>(w) * h);
+    const size_t pixels = static_cast<size_t>(w) * static_cast<size_t>(h);
+    frame_px_.resize(pixels);
     for (int y = 0; y < h; ++y) {
         const uint8_t* row = argb + static_cast<size_t>(y) * stride;
         for (int x = 0; x < w; ++x) {
@@ -1254,19 +1286,18 @@ void JackInChip::offer_frame(const uint8_t* argb, uint32_t stride, int w, int h,
             const uint16_t r = (v >> 19) & 0x1f;
             const uint16_t g = (v >> 10) & 0x3f;
             const uint16_t b = (v >> 3) & 0x1f;
-            px[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>((r << 11) | (g << 5) | b);
+            frame_px_[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>((r << 11) | (g << 5) | b);
         }
     }
     // A new screen, size, or link starts from a full frame.
-    const bool full = last_px_.size() != px.size() || last_screen_ != screen;
+    const bool full = last_px_.size() != frame_px_.size() || last_screen_ != screen;
     last_screen_ = screen;
+    bool sent_all = true;
     int y = 0;
     while (y < h) {
         if (!full) {
-            bool same = true;
             const size_t off = static_cast<size_t>(y) * w;
-            same = std::equal(px.begin() + off, px.begin() + off + w, last_px_.begin() + off);
-            if (same) {
+            if (std::equal(frame_px_.begin() + off, frame_px_.begin() + off + w, last_px_.begin() + off)) {
                 ++y;
                 continue;
             }
@@ -1275,19 +1306,23 @@ void JackInChip::offer_frame(const uint8_t* argb, uint32_t stride, int w, int h,
         while (end < h && end - y < 16) {
             if (!full) {
                 const size_t off = static_cast<size_t>(end) * w;
-                if (std::equal(px.begin() + off, px.begin() + off + w, last_px_.begin() + off)) break;
+                if (std::equal(frame_px_.begin() + off, frame_px_.begin() + off + w, last_px_.begin() + off)) break;
             }
             ++end;
         }
-        if (!send_frame_band(screen, w, h, px, y, end)) {
+        if (!send_frame_band(screen, w, h, frame_px_, y, end)) {
             // The PC isn't reading (a Yes/No box is up there): skip the rest and
             // start from a whole picture once it reads again.
-            px.clear();
+            sent_all = false;
             break;
         }
         y = end;
     }
-    last_px_ = std::move(px);
+    if (sent_all) {
+        last_px_.swap(frame_px_);
+    } else {
+        last_px_.clear();
+    }
     if (input_pending_) {
         input_pending_ = false;
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - input_at_).count();

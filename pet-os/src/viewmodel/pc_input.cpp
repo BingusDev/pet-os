@@ -37,7 +37,7 @@ PcInputBatch drain_pc_requests(AliceViewModel& vm,
     std::string id;
     while (jack->take_open(id)) {
         const size_t index = model::chip_index(id.c_str());
-        if (index >= model::kChipCount) continue;
+        if (index >= model::kChipCount || !vm.chip_module(index)) continue;
         jack->set_switching(true);
         vm.open_chip(index);
         jack->set_switching(false);
@@ -48,7 +48,7 @@ PcInputBatch drain_pc_requests(AliceViewModel& vm,
     static std::chrono::steady_clock::time_point char_log_next{};
     chips::JackInChip::Input input;
     while (jack->take_input(input)) {
-        const auto* active = vm.active_chip();
+        ChipModule* active = vm.active_chip();
         if (!active || !chips::JackInChip::pc_capable(active->id())) {
             ++batch.dropped;
             continue;
@@ -65,15 +65,19 @@ PcInputBatch drain_pc_requests(AliceViewModel& vm,
             timed_input(*jack, "handle_char", char_log_next, [&] { vm.handle_char(input.utf8); });
         } else {
             ++batch.keys;
-            const size_t index = model::chip_index(active->id());
-            timed_input(*jack, "handle_key", key_log_next, [&] { vm.handle_key(input.key); });
-            // ESC (or right click) at the chip's top level leaves it for the PET's
-            // folder, where the PC has nothing left to drive: keep the PC's chip up
-            // instead (the PC app's HOME is how the PC leaves it).
-            if (vm.active_chip() != vm.chip_module(index) && jack->connected() && !jack->pc_chip().empty()) {
-                jack->set_switching(true);
-                vm.open_chip(index);
-                jack->set_switching(false);
+            if (!jack->pc_chip().empty() && active->id() == jack->pc_chip()) {
+                // ESC (or right click) at the chip's top level would otherwise leave
+                // for the PET's folder; dispatch directly to the chip so it stays up
+                // (the PC app's HOME is how the PC leaves it).
+                timed_input(*jack, "handle_key", key_log_next, [&] { active->handle_key(input.key); });
+            } else {
+                const size_t index = model::chip_index(active->id());
+                timed_input(*jack, "handle_key", key_log_next, [&] { vm.handle_key(input.key); });
+                if (vm.active_chip() != vm.chip_module(index) && jack->connected() && !jack->pc_chip().empty()) {
+                    jack->set_switching(true);
+                    vm.open_chip(index);
+                    jack->set_switching(false);
+                }
             }
         }
     }

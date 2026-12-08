@@ -31,6 +31,7 @@ public:
     ~VoiceChip() override;
 
     const char* id() const override { return "voice"; }
+    void enter() override;
     void leave() override;
     bool handle_key(Key key) override;
     void handle_char(const std::string& utf8) override;
@@ -61,13 +62,16 @@ public:
     void stop_listening();
 
 private:
+    void cancel_listening();
     void speak(const std::string& text);
     void sample_level();
     void fail(const std::string& message);
 
     model::PetConfig config_;
     std::string desktop_wav_;
+    std::string temp_dir_;
     std::string record_path_;
+    uint64_t record_seq_{0};
     pid_t recorder_{-1};
     pid_t tts_{-1};
     State state_{State::Idle};
@@ -80,6 +84,7 @@ private:
     std::vector<std::string> reply_lines_;
     size_t reply_page_{0};
     std::string error_;
+    bool active_{false};
     bool muted_{false};
     bool go_home_{false};
     Mailbox<BridgeReply> replies_;

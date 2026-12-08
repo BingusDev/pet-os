@@ -5,6 +5,7 @@
 #include "viewmodel/chips/remote_chip.h"
 
 #include "platform/process.h"
+#include "viewmodel/chips/list_nav.h"
 
 #include <unistd.h>
 
@@ -118,7 +119,7 @@ void RemoteChip::load() {
                     const auto bar = value.find('|');
                     if (bar == std::string::npos) continue;
                     MacroStep step{trim(value.substr(0, bar)), trim(value.substr(bar + 1)), 0};
-                    if (step.device == "wait") step.wait_s = std::max(0, std::atoi(step.button.c_str()));
+                    if (step.device == "wait") step.wait_s = std::clamp(std::atoi(step.button.c_str()), 0, 3600);
                     macro.steps.push_back(std::move(step));
                 }
             }
@@ -144,9 +145,24 @@ bool RemoteChip::save(const Device& device) {
         for (size_t i = 0; i < kButtonCount; ++i) {
             if (!device.codes[i].empty()) out << kButtons[i] << "=" << ir::to_text(device.codes[i]) << "\n";
         }
+        out.flush();
+        if (!out) {
+            out.close();
+            fs::remove(tmp, ec);
+            status_ = "can't write " + dir_;
+            status_error_ = true;
+            return false;
+        }
     }
     fs::rename(tmp, device.file, ec);
-    return !ec;
+    if (ec) {
+        std::error_code rm_ec;
+        fs::remove(tmp, rm_ec);
+        status_ = "can't save " + device.name;
+        status_error_ = true;
+        return false;
+    }
+    return true;
 }
 
 void RemoteChip::enter() {
@@ -161,9 +177,13 @@ void RemoteChip::leave() {
     if (view_ == View::Learn) finish_learn();
     view_ = View::Devices;
     ++generation_;  // drop any capture still running
+    ++send_generation_;
+    sending_ = false;
+    macro_done_ = true;
 }
 
 void RemoteChip::open_pad(size_t index) {
+    if (index >= devices_.size()) return;
     device_ = index;
     button_ = 0;
     view_ = View::Pad;
@@ -173,6 +193,7 @@ void RemoteChip::open_pad(size_t index) {
 }
 
 void RemoteChip::start_learn(size_t index) {
+    if (index >= devices_.size()) return;
     device_ = index;
     button_ = 0;
     view_ = View::Learn;
@@ -227,11 +248,15 @@ void RemoteChip::send(const ir::Raw& raw, const std::string& what) {
         touch();
         return;
     }
+    const size_t gen = ++send_generation_;
     sending_ = true;
+    send_busy_ = true;
     status_ = "sending " + what;
     status_error_ = false;
-    ir_.run([dev = config_.ir_send_device, raw]() {
+    ir_.run([dev = config_.ir_send_device, raw, gen]() {
         IrResult result;
+        result.kind = IrResult::Kind::Send;
+        result.generation = gen;
         char path[] = "/tmp/pet-os-ir-XXXXXX";
         const int fd = mkstemp(path);
         if (fd < 0) {
@@ -247,7 +272,7 @@ void RemoteChip::send(const ir::Raw& raw, const std::string& what) {
             return result;
         }
         result = run_ir_ctl({"ir-ctl", "-d", dev, std::string("--send=") + path}, IrResult::Kind::Send,
-                            kSendTimeoutMs, 0);
+                            kSendTimeoutMs, gen);
         ::unlink(path);
         return result;
     });
@@ -256,7 +281,8 @@ void RemoteChip::send(const ir::Raw& raw, const std::string& what) {
 
 void RemoteChip::on_ir_result(const IrResult& result) {
     if (result.kind == IrResult::Kind::Send) {
-        if (!sending_) return;  // a send we stopped caring about (macro stopped)
+        send_busy_ = false;
+        if (result.generation != send_generation_ || !sending_) return;  // a send we stopped caring about
         sending_ = false;
         if (view_ == View::MacroRun && !macro_done_) {
             if (!result.ok) {
@@ -284,7 +310,7 @@ void RemoteChip::on_ir_result(const IrResult& result) {
         if (listening) launch_capture();
         return;
     }
-    if (!listening) return;
+    if (!listening || device_ >= devices_.size() || button_ >= kButtonCount) return;
     if (result.ok) {
         devices_[device_].codes[button_] = result.raw;
         learn_state_ = LearnState::Captured;
@@ -297,6 +323,9 @@ void RemoteChip::on_ir_result(const IrResult& result) {
 }
 
 void RemoteChip::start_macro(size_t index) {
+    if (index >= macros_.size()) return;
+    ++send_generation_;
+    sending_ = false;
     macro_ = index;
     step_ = 0;
     wait_left_ms_ = 0;
@@ -308,32 +337,42 @@ void RemoteChip::start_macro(size_t index) {
 }
 
 void RemoteChip::run_step() {
-    const Macro& macro = macros_[macro_];
-    if (step_ >= macro.steps.size()) {
+    if (macro_ >= macros_.size()) {
         macro_done_ = true;
-        if (!status_error_) status_ = "done";
         touch();
         return;
     }
-    const MacroStep& step = macro.steps[step_];
-    if (step.device == "wait") {
-        wait_left_ms_ = static_cast<uint32_t>(step.wait_s) * 1000u;
-        touch();
+    const Macro& macro = macros_[macro_];
+    while (step_ < macro.steps.size()) {
+        const MacroStep& step = macro.steps[step_];
+        if (step.device == "wait") {
+            const int wait_s = std::clamp(step.wait_s, 0, 3600);
+            if (wait_s == 0) {
+                ++step_;
+                continue;
+            }
+            wait_left_ms_ = static_cast<uint32_t>(wait_s) * 1000u;
+            touch();
+            return;
+        }
+        const auto dev = std::find_if(devices_.begin(), devices_.end(), [&](const Device& d) { return d.name == step.device; });
+        const size_t b = button_index(step.button);
+        if (dev == devices_.end() || b >= kButtonCount || dev->codes[b].empty()) {
+            status_ = "step " + std::to_string(step_ + 1) + ": no " + step.device + " " + step.button;
+            status_error_ = true;
+            ++step_;
+            continue;
+        }
+        send(dev->codes[b], step.device + " " + step.button);
         return;
     }
-    const auto dev = std::find_if(devices_.begin(), devices_.end(), [&](const Device& d) { return d.name == step.device; });
-    const size_t b = button_index(step.button);
-    if (dev == devices_.end() || b >= kButtonCount || dev->codes[b].empty()) {
-        status_ = "step " + std::to_string(step_ + 1) + ": no " + step.device + " " + step.button;
-        status_error_ = true;
-        ++step_;
-        run_step();
-        return;
-    }
-    send(dev->codes[b], step.device + " " + step.button);
+    macro_done_ = true;
+    if (!status_error_) status_ = "done";
+    touch();
 }
 
 void RemoteChip::move_pad(Key key) {
+    if (button_ >= kButtonCount) button_ = 0;
     // Row/column of the current button in the 4/5/6 grid.
     size_t row = 0, col = button_;
     while (col >= kRowSizes[row]) col -= kRowSizes[row++];
@@ -365,8 +404,7 @@ bool RemoteChip::handle_key(Key key) {
     case View::Name:
         if (key == Key::Escape) view_ = View::Devices;
         if (key == Key::Backspace && !name_input_.empty()) {
-            do name_input_.pop_back();
-            while (!name_input_.empty() && (static_cast<unsigned char>(name_input_.back()) & 0xC0) == 0x80);
+            utf8_drop_last(name_input_);
         }
         if (key == Key::Enter && !trim(name_input_).empty()) {
             Device device;
@@ -383,10 +421,14 @@ bool RemoteChip::handle_key(Key key) {
         break;
     case View::Pad:
         if (key == Key::Escape) {
+            ++send_generation_;
+            sending_ = false;
             view_ = View::Devices;
             status_.clear();
         } else if (key == Key::Enter) {
-            if (!sending_) send(devices_[device_].codes[button_], kButtons[button_]);
+            if (!sending_ && !send_busy_ && device_ < devices_.size() && button_ < kButtonCount) {
+                send(devices_[device_].codes[button_], kButtons[button_]);
+            }
         } else {
             move_pad(key);
         }
@@ -403,6 +445,8 @@ bool RemoteChip::handle_key(Key key) {
         break;
     case View::MacroRun:
         if (key == Key::Escape || (key == Key::Enter && macro_done_)) {
+            ++send_generation_;
+            sending_ = false;
             macro_done_ = true;  // a send still in flight finishes, nothing more runs
             view_ = View::Macros;
         }
@@ -434,7 +478,7 @@ void RemoteChip::handle_char(const std::string& utf8) {
             next_button();
         } else if (c == 'r' && learn_state_ != LearnState::Listening) {
             listen();
-        } else if (c == 't' && !sending_) {
+        } else if (c == 't' && !sending_ && !send_busy_ && device_ < devices_.size() && button_ < kButtonCount) {
             send(devices_[device_].codes[button_], kButtons[button_]);
         }
     }

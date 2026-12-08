@@ -4,10 +4,11 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 
 const execFileAsync = promisify(execFile);
 
+const MAX_JSON_BODY_BYTES = 64 * 1024;
 const PORT = Number(process.env.PET_BRIDGE_PORT || 8797);
 const BRIDGE_TOKEN = process.env.PET_BRIDGE_TOKEN || '';
 const DEFAULT_OPENCLAW_SESSION_KEY = process.env.OPENCLAW_SESSION_KEY || '';
@@ -64,24 +65,53 @@ function sendJson(res, status, data) {
 }
 
 async function readJsonBody(req) {
+  const contentLength = Number(req.headers['content-length']);
+  if (Number.isFinite(contentLength) && contentLength > MAX_JSON_BODY_BYTES) {
+    throw Object.assign(new Error('Request body too large (64 KB max)'), { status: 413 });
+  }
   const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_JSON_BODY_BYTES) {
+      req.destroy();
+      throw Object.assign(new Error('Request body too large (64 KB max)'), { status: 413 });
+    }
+    chunks.push(chunk);
+  }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
-  return raw ? JSON.parse(raw) : {};
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      throw Object.assign(new Error('Invalid JSON body'), { status: 400 });
+    }
+    throw err;
+  }
 }
 
-function requireToken(req, res) {
+function hasValidToken(req, url) {
   if (!BRIDGE_TOKEN) return true;
-  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   const header = req.headers.authorization || '';
   const token = url.searchParams.get('token') || header.replace(/^Bearer\s+/i, '');
-  if (token === BRIDGE_TOKEN) return true;
+  const a = Buffer.from(token);
+  const b = Buffer.from(BRIDGE_TOKEN);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function requireToken(req, res, url) {
+  if (hasValidToken(req, url)) return true;
   sendJson(res, 401, { ok: false, error: 'Unauthorized' });
   return false;
 }
 
 async function gatewayCall(method, params = {}, timeoutMs = 45000) {
-  const { stdout } = await execFileAsync('openclaw', ['gateway', 'call', method, '--json', '--params', JSON.stringify(params)], { timeout: timeoutMs });
+  const { stdout } = await execFileAsync(
+    'openclaw',
+    ['gateway', 'call', method, '--json', '--params', JSON.stringify(params)],
+    { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }
+  );
   return JSON.parse(stdout || '{}');
 }
 
@@ -255,7 +285,24 @@ async function createOpenClawSession(requestedKey) {
   return typeof result?.key === 'string' && result.key.trim() ? result.key.trim() : requestedKey;
 }
 
-async function sendToOpenClaw(input) {
+let openClawQueue = Promise.resolve();
+
+function sendToOpenClaw(input) {
+  const run = () => sendToOpenClawInner(input);
+  const next = openClawQueue.then(run, run);
+  openClawQueue = next.catch(() => {});
+  return next;
+}
+
+function raceWithTimeout(promise, ms, fallbackFn) {
+  let timer;
+  const timeoutPromise = new Promise(resolve => {
+    timer = setTimeout(() => resolve(fallbackFn()), ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+}
+
+async function sendToOpenClawInner(input) {
   const started = Date.now();
   if (!activeOpenClawSessionKey) {
     stats.last_latency_ms = Date.now() - started;
@@ -337,10 +384,7 @@ async function handleWeatherCommand() {
       return cachedWeatherReply('weather refresh failed');
     });
 
-  return Promise.race([
-    request,
-    new Promise(resolve => setTimeout(() => resolve(cachedWeatherReply('weather refresh is slow')), PET_SLOW_ACTION_FALLBACK_MS))
-  ]);
+  return raceWithTimeout(request, PET_SLOW_ACTION_FALLBACK_MS, () => cachedWeatherReply('weather refresh is slow'));
 }
 
 function remindersPrompt() {
@@ -393,10 +437,7 @@ async function handleRemindersCommand() {
       return cachedRemindersReply('reminders refresh failed');
     });
 
-  return Promise.race([
-    request,
-    new Promise(resolve => setTimeout(() => resolve(cachedRemindersReply('reminders refresh is slow')), PET_SLOW_ACTION_FALLBACK_MS))
-  ]);
+  return raceWithTimeout(request, PET_SLOW_ACTION_FALLBACK_MS, () => cachedRemindersReply('reminders refresh is slow'));
 }
 
 function formatBridgeTime(date = new Date()) {
@@ -586,15 +627,20 @@ async function handleSessionCommand(req, res, pathname) {
 await loadSessionState();
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  let url;
+  try {
+    url = new URL(req.url || '/', 'http://localhost');
+  } catch {
+    return sendJson(res, 400, { ok: false, error: 'Bad request URL' });
+  }
   const pathname = url.pathname.replace(/\/+$/, '') || '/';
 
   try {
     if (req.method === 'GET' && (pathname === '/' || pathname === '/health')) {
-      return sendJson(res, 200, statusPayload());
+      return sendJson(res, 200, hasValidToken(req, url) ? statusPayload() : { ok: true });
     }
 
-    if (pathname.startsWith('/api/') && !requireToken(req, res)) return;
+    if (pathname.startsWith('/api/') && !requireToken(req, res, url)) return;
 
     if (req.method === 'GET' && pathname === '/api/pet/status') {
       return sendJson(res, 200, statusPayload());
@@ -647,9 +693,14 @@ const server = http.createServer(async (req, res) => {
 
     return sendJson(res, 404, { ok: false, error: 'Not found' });
   } catch (err) {
-    noteError(err);
+    const status = Number.isInteger(err?.status) ? err.status : 500;
+    if (status >= 500) noteError(err);
     console.error(`[pet-bridge] ${req.method} ${pathname} failed`, err);
-    return sendJson(res, 500, { ok: false, error: String(err?.message || err), mood: 'alert', mood_reason: 'server-error' });
+    if (!res.headersSent) {
+      sendJson(res, status, { ok: false, error: String(err?.message || err), mood: 'alert', mood_reason: status >= 500 ? 'server-error' : 'bad-request' });
+      if (status === 413 && !req.destroyed) res.once('finish', () => req.destroy());
+    }
+    return undefined;
   }
 });
 

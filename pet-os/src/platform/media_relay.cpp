@@ -3,6 +3,7 @@
  */
 
 #include "platform/media_relay.h"
+#include "platform/jack_link.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -17,10 +18,13 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <thread>
 #include <utility>
@@ -43,6 +47,11 @@ int make_pipe(int fds[2]) {
 #endif
 }
 
+void set_nonblocking(int fd) {
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
 int accept_cloexec(int fd) {
 #ifdef __linux__
     return ::accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
@@ -55,6 +64,7 @@ int accept_cloexec(int fd) {
 
 constexpr size_t kMaxHead = 32 * 1024;
 constexpr size_t kMaxBody = 16 * 1024 * 1024;
+constexpr int kMaxActive = 32;
 constexpr const char* kCookie = "pet-os_relay";
 
 std::string lower(std::string v) {
@@ -138,8 +148,8 @@ void send_status(int fd, int code, const char* reason, const std::string& extra 
 std::string config_line(const char* name, const std::string& value) {
     std::string out = std::string(name) + " = \"";
     for (char c : value) {
+        if (c == '\r' || c == '\n' || c == '\0') continue;
         if (c == '\\' || c == '"') out += '\\';
-        if (c == '\r' || c == '\n') continue;
         out += c;
     }
     return out + "\"\n";
@@ -210,6 +220,8 @@ struct MediaRelay::State {
     };
     std::mutex mutex;
     std::map<std::string, File> files;
+    std::deque<std::string> file_order;
+    std::set<int> client_fds;
     std::string site_origin;
     std::vector<std::string> site_headers;
     std::string site_token;
@@ -261,12 +273,17 @@ void MediaRelay::stop() {
     auto state = state_;
     if (!state || state->listen_fd < 0) return;
     state->stopping = true;
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        for (int cfd : state->client_fds) ::shutdown(cfd, SHUT_RDWR);
+        state->files.clear();
+        state->file_order.clear();
+        state->site_token.clear();
+    }
+    ::shutdown(state->listen_fd, SHUT_RDWR);
     if (state->thread.joinable()) state->thread.join();
     ::close(state->listen_fd);
     state->listen_fd = -1;
-    std::lock_guard<std::mutex> lock(state->mutex);
-    state->files.clear();
-    state->site_token.clear();
 }
 
 bool MediaRelay::running() const { return state_ && state_->listen_fd >= 0 && !state_->stopping; }
@@ -278,8 +295,12 @@ std::string MediaRelay::add_file(const std::string& upstream_url, const std::vec
     const std::string token = random_token();
     if (token.empty()) return "";
     std::lock_guard<std::mutex> lock(state_->mutex);
-    if (state_->files.size() > 64) state_->files.erase(state_->files.begin());
+    while (state_->file_order.size() >= 64) {
+        state_->files.erase(state_->file_order.front());
+        state_->file_order.pop_front();
+    }
     state_->files[token] = {upstream_url, headers};
+    state_->file_order.push_back(token);
     return "/m/" + token + "/" + url_encode(name);
 }
 
@@ -310,14 +331,36 @@ void MediaRelay::State::serve(std::shared_ptr<State> self) {
     while (!self->stopping) {
         pollfd p{listen_fd, POLLIN, 0};
         if (::poll(&p, 1, 300) <= 0) continue;
+        if (self->stopping) break;
         const int fd = accept_cloexec(listen_fd);
         if (fd < 0) continue;
-        timeval tv{20, 0};
-        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        if (self->active.load() >= kMaxActive) {
+            timeval reject_tv{1, 0};
+            ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &reject_tv, sizeof(reject_tv));
+            send_status(fd, 503, "Service Unavailable");
+            ::close(fd);
+            continue;
+        }
+        timeval rcv_tv{20, 0};
+        timeval snd_tv{15, 0};
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+        {
+            std::lock_guard<std::mutex> lock(self->mutex);
+            if (self->stopping) {
+                ::close(fd);
+                break;
+            }
+            self->client_fds.insert(fd);
+        }
         ++self->active;
         // Each request owns a thread for its whole stream (a video can run for hours).
         std::thread([self, fd] {
             self->handle(fd);
+            {
+                std::lock_guard<std::mutex> lock(self->mutex);
+                self->client_fds.erase(fd);
+            }
             ::close(fd);
             --self->active;
         }).detach();
@@ -374,7 +417,10 @@ void MediaRelay::State::handle(int fd) {
             send_status(fd, 403, "Forbidden");
             return;
         }
-        if (go.empty() || go[0] != '/' || go.find("//") == 0 || go.find_first_of("\r\n") != std::string::npos) go = "/";
+        if (go.empty() || go[0] != '/' || (go.size() > 1 && (go[1] == '/' || go[1] == '\\')) ||
+            go.find_first_of("\r\n") != std::string::npos) {
+            go = "/";
+        }
         send_status(fd, 302, "Found",
                     "Location: " + go + "\r\nSet-Cookie: " + kCookie + "=" + token +
                         "; Path=/; HttpOnly; SameSite=Lax\r\nCache-Control: no-store\r\n");
@@ -392,6 +438,12 @@ void MediaRelay::State::forward(int fd, const Request& req, const std::string& u
     // globoff: [ ] { } in the PC's URL (ROM file names such as "Game [!].zip")
     // are part of the name, not curl ranges ("bad range specification", a 502).
     std::string config = "globoff\n" + config_line("url", url);
+    const std::string proxy = platform::jack::proxy_url();
+    if (!proxy.empty()) {
+        config += config_line("proxy", proxy);
+        config += config_line("noproxy",
+                              "127.0.0.1,localhost,10.55.0.1,.ts.net,100.64.0.0/10,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16");
+    }
     if (req.method != "GET" && req.method != "HEAD") config += config_line("request", req.method);
     for (const auto& h : extra) config += config_line("header", h);
     config += config_line("header", "Expect:");
@@ -442,11 +494,32 @@ void MediaRelay::State::forward(int fd, const Request& req, const std::string& u
     argv.push_back(nullptr);
     const pid_t pid = ::fork();
     if (pid == 0) {
-        const int null_fd = ::open("/dev/null", O_RDWR);
-        ::dup2(has_body ? in[0] : null_fd, 0);
-        ::dup2(out[1], 1);
-        ::dup2(null_fd, 2);
-        ::dup2(cfg[0], 3);
+        int null_fd = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+        int in_fd = has_body ? in[0] : -1;
+        int out_fd = out[1];
+        int cfg_fd = cfg[0];
+        auto relocate = [](int& f) {
+            if (f >= 0 && f <= 3) {
+                const int moved = ::fcntl(f, F_DUPFD_CLOEXEC, 4);
+                if (moved >= 0) f = moved;
+            }
+        };
+        relocate(null_fd);
+        relocate(in_fd);
+        relocate(out_fd);
+        relocate(cfg_fd);
+        auto install_fd = [](int src, int dst) {
+            if (src < 0) return;
+            if (src == dst) {
+                ::fcntl(dst, F_SETFD, 0);
+            } else {
+                ::dup2(src, dst);
+            }
+        };
+        install_fd(has_body ? in_fd : null_fd, 0);
+        install_fd(out_fd, 1);
+        install_fd(null_fd, 2);
+        install_fd(cfg_fd, 3);
         ::execvp("curl", argv.data());
         ::_exit(127);
     }
@@ -459,37 +532,77 @@ void MediaRelay::State::forward(int fd, const Request& req, const std::string& u
         if (has_body) ::close(in[1]);
         return send_status(fd, 500, "Internal Error");
     }
-    (void)!::write(cfg[1], config.data(), config.size());
-    ::close(cfg[1]);
-    if (has_body) {
-        size_t off = 0;
-        while (off < req.body.size()) {
-            const ssize_t n = ::write(in[1], req.body.data() + off, req.body.size() - off);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) break;
-            off += static_cast<size_t>(n);
-        }
-        ::close(in[1]);
-    }
+    set_nonblocking(cfg[1]);
+    set_nonblocking(out[0]);
+    if (has_body) set_nonblocking(in[1]);
+
+    int cfg_fd = cfg[1];
+    size_t cfg_off = 0;
+    int in_fd = has_body ? in[1] : -1;
+    size_t in_off = 0;
 
     std::string head;
     bool head_sent = false;
     char buf[64 * 1024];
     bool client_gone = false;
     while (!stopping && !client_gone) {
-        pollfd p[2] = {{out[0], POLLIN, 0}, {fd, POLLIN, 0}};
-        const int r = ::poll(p, 2, 1000);
+        pollfd p[4] = {
+            {out[0], POLLIN, 0},
+            {fd, POLLIN, 0},
+            {cfg_fd, POLLOUT, 0},
+            {in_fd, POLLOUT, 0},
+        };
+        const int r = ::poll(p, 4, 1000);
         if (r < 0 && errno != EINTR) break;
         if (r <= 0) continue;
         if (p[1].revents & (POLLIN | POLLHUP | POLLERR)) {
             // The PC never sends more after the request: data or EOF here means it left.
             char probe;
             const ssize_t n = ::recv(fd, &probe, 1, MSG_DONTWAIT);
-            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) client_gone = true;
+            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                client_gone = true;
+                break;
+            }
         }
-        if (!(p[0].revents & (POLLIN | POLLHUP))) continue;
+        if (cfg_fd >= 0 && (p[2].revents & (POLLOUT | POLLERR | POLLHUP))) {
+            while (cfg_off < config.size()) {
+                const ssize_t n = ::write(cfg_fd, config.data() + cfg_off, config.size() - cfg_off);
+                if (n > 0) {
+                    cfg_off += static_cast<size_t>(n);
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) continue;
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                ::close(cfg_fd);
+                cfg_fd = -1;
+                break;
+            }
+            if (cfg_fd >= 0 && cfg_off >= config.size()) {
+                ::close(cfg_fd);
+                cfg_fd = -1;
+            }
+        }
+        if (in_fd >= 0 && (p[3].revents & (POLLOUT | POLLERR | POLLHUP))) {
+            while (in_off < req.body.size()) {
+                const ssize_t n = ::write(in_fd, req.body.data() + in_off, req.body.size() - in_off);
+                if (n > 0) {
+                    in_off += static_cast<size_t>(n);
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) continue;
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                ::close(in_fd);
+                in_fd = -1;
+                break;
+            }
+            if (in_fd >= 0 && in_off >= req.body.size()) {
+                ::close(in_fd);
+                in_fd = -1;
+            }
+        }
+        if (!(p[0].revents & (POLLIN | POLLHUP | POLLERR))) continue;
         const ssize_t n = ::read(out[0], buf, sizeof(buf));
-        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if (n <= 0) break;
         if (head_sent) {
             if (!send_all(fd, buf, static_cast<size_t>(n))) client_gone = true;
@@ -509,10 +622,25 @@ void MediaRelay::State::forward(int fd, const Request& req, const std::string& u
         }
         head.clear();
     }
+    if (cfg_fd >= 0) ::close(cfg_fd);
+    if (in_fd >= 0) ::close(in_fd);
     ::close(out[0]);
     ::kill(pid, SIGTERM);
     int status = 0;
-    ::waitpid(pid, &status, 0);
+    bool reaped = false;
+    const auto kill_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (std::chrono::steady_clock::now() < kill_deadline) {
+        const pid_t wr = ::waitpid(pid, &status, WNOHANG);
+        if (wr == pid || (wr < 0 && errno != EINTR)) {
+            reaped = true;
+            break;
+        }
+        if (wr == 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!reaped) {
+        ::kill(pid, SIGKILL);
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
     if (!head_sent && !client_gone) send_status(fd, 502, "Bad Gateway");
 }
 
@@ -537,9 +665,11 @@ std::string MediaRelay::rewrite_response_head(const std::string& head, const std
             name == "content-security-policy") {
             continue;
         }
-        if (name == "location" && !origin.empty() && value.rfind(origin, 0) == 0) {
+        if (name == "location" && !origin.empty() && value.rfind(origin, 0) == 0 &&
+            (value.size() == origin.size() || value[origin.size()] == '/' || value[origin.size()] == '?' ||
+             value[origin.size()] == '#')) {
             value = value.substr(origin.size());
-            if (value.empty()) value = "/";
+            if (value.empty() || value[0] != '/') value = "/" + value;
         }
         if (name == "set-cookie") {
             // The PC talks plain http to the PET: Secure cookies would be dropped.

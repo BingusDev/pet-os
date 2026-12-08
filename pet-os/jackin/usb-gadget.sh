@@ -24,9 +24,16 @@
 set -euo pipefail
 
 G=/sys/kernel/config/usb_gadget/pet-os
-APP_DIR=${PETOS_JACKIN_APP:-/usr/share/pet-os/jackin/windows}
-UNIX_APP_DIR=${PETOS_JACKIN_UNIX_APP:-/usr/share/pet-os/jackin/unix}
-IMAGE=${PETOS_JACKIN_IMAGE:-/var/lib/pet-os/jackin.img}
+if [ -n "${SUDO_USER:-}" ]; then
+    APP_DIR=/usr/share/pet-os/jackin/windows
+    UNIX_APP_DIR=/usr/share/pet-os/jackin/unix
+    IMAGE=/var/lib/pet-os/jackin.img
+else
+    APP_DIR=${PETOS_JACKIN_APP:-/usr/share/pet-os/jackin/windows}
+    UNIX_APP_DIR=${PETOS_JACKIN_UNIX_APP:-/usr/share/pet-os/jackin/unix}
+    IMAGE=${PETOS_JACKIN_IMAGE:-/var/lib/pet-os/jackin.img}
+fi
+IMAGE_STAMP="${IMAGE}.sha256"
 IMAGE_MB=16
 BRIDGE=br-jack
 # USB-C mux LED: 1 = port acts as a device (gadget), 0 = hub/host. Written only if this sysfs LED exists.
@@ -41,6 +48,30 @@ say() { echo "usb-gadget: $*" >&2; }
 die() { say "$*"; exit 1; }
 
 need_root() { [ "$(id -u)" -eq 0 ] || die "needs root"; }
+
+app_hash() {
+    find "$APP_DIR" "$UNIX_APP_DIR" -type f -print0 2>/dev/null |
+        LC_ALL=C sort -z |
+        xargs -0 sha256sum 2>/dev/null |
+        sha256sum | awk '{print $1}'
+}
+
+stop_pidfile_dnsmasq() {
+    local pid="" comm=""
+    [ -f "$PIDFILE" ] || return 0
+    IFS= read -r pid <"$PIDFILE" 2>/dev/null || true
+    case "$pid" in
+        ''|*[!0-9]*) ;;
+        *)
+            if [ -r "/proc/$pid/comm" ]; then
+                IFS= read -r comm <"/proc/$pid/comm" 2>/dev/null || true
+                if [ "$comm" = "dnsmasq" ]; then
+                    kill "$pid" 2>/dev/null || true
+                fi
+            fi ;;
+    esac
+    rm -f "$PIDFILE"
+}
 
 make_image() {
     command -v mkfs.vfat >/dev/null || die "mkfs.vfat missing (apt install dosfstools)"
@@ -59,6 +90,9 @@ make_image() {
     MTOOLS_SKIP_CHECK=1 mcopy -i "$tmp" "$UNIX_APP_DIR/JackIn.command" "$UNIX_APP_DIR/JackIn.sh" "$UNIX_APP_DIR/jackin-client.sh" ::/
     MTOOLS_SKIP_CHECK=1 mcopy -i "$tmp" "$UNIX_APP_DIR/README.txt" ::/README-MAC-LINUX.txt
     mv "$tmp" "$IMAGE"
+    if command -v sha256sum >/dev/null 2>&1; then
+        app_hash >"$IMAGE_STAMP" 2>/dev/null || true
+    fi
     say "image $IMAGE from $APP_DIR and $UNIX_APP_DIR"
 }
 
@@ -118,8 +152,17 @@ up() {
     local udc
     udc=$(udc_name)
     [ -n "$udc" ] || die "no USB device controller (add dtoverlay=dwc2,dr_mode=peripheral to config.txt and reboot)"
-    # A new package puts a newer app in $APP_DIR: rebuild the drive so the PC gets it.
-    if [ ! -f "$IMAGE" ] || [ -n "$(find "$APP_DIR" "$UNIX_APP_DIR" -newer "$IMAGE" -print -quit 2>/dev/null)" ]; then
+    # A new package puts a newer app in $APP_DIR (dpkg preserves mtime, updates ctime):
+    # rebuild the drive on cnewer or content-hash mismatch so the PC always gets it.
+    local need_img=0 cur_hash="" prev_hash=""
+    if [ ! -f "$IMAGE" ] || [ -n "$(find "$APP_DIR" "$UNIX_APP_DIR" -cnewer "$IMAGE" -print -quit 2>/dev/null)" ]; then
+        need_img=1
+    elif command -v sha256sum >/dev/null 2>&1; then
+        cur_hash=$(app_hash)
+        [ -r "$IMAGE_STAMP" ] && IFS= read -r prev_hash <"$IMAGE_STAMP" || true
+        [ -n "$cur_hash" ] && [ "$cur_hash" != "$prev_hash" ] && need_img=1
+    fi
+    if [ "$need_img" -eq 1 ]; then
         make_image
     fi
     modprobe libcomposite 2>/dev/null || true
@@ -181,16 +224,27 @@ up() {
     echo "$udc" >UDC
     cd /
 
-    # One address whichever link the PC picked.
+    # One address whichever link the PC picked; read kernel-assigned interface names.
     ip link add "$BRIDGE" type bridge 2>/dev/null || true
+    local rndis_if="" ecm_if="" ifc attached=0
     for _ in $(seq 1 20); do
-        ip link show usb0 >/dev/null 2>&1 && ip link show usb1 >/dev/null 2>&1 && break
+        [ -r "$G/functions/rndis.usb0/ifname" ] && rndis_if=$(tr -d '\r\n' <"$G/functions/rndis.usb0/ifname" 2>/dev/null || true)
+        [ -r "$G/functions/ecm.usb1/ifname" ] && ecm_if=$(tr -d '\r\n' <"$G/functions/ecm.usb1/ifname" 2>/dev/null || true)
+        if [ -n "$rndis_if" ] && [ -n "$ecm_if" ] &&
+            ip link show "$rndis_if" >/dev/null 2>&1 && ip link show "$ecm_if" >/dev/null 2>&1; then
+            break
+        fi
         sleep 0.25
     done
-    for ifc in usb0 usb1; do
-        ip link set "$ifc" master "$BRIDGE" 2>/dev/null || say "no $ifc"
-        ip link set "$ifc" up 2>/dev/null || true
+    for ifc in "$rndis_if" "$ecm_if"; do
+        [ -n "$ifc" ] || continue
+        if ip link set "$ifc" master "$BRIDGE" 2>/dev/null && ip link set "$ifc" up 2>/dev/null; then
+            attached=$((attached + 1))
+        else
+            say "no $ifc"
+        fi
     done
+    [ "$attached" -gt 0 ] || die "neither USB network interface attached to $BRIDGE"
     ip addr replace "$PET_IP/30" dev "$BRIDGE"
     ip link set "$BRIDGE" up
 
@@ -206,9 +260,10 @@ up() {
             systemctl stop "$DNSMASQ_UNIT" 2>/dev/null || true
             systemctl reset-failed "$DNSMASQ_UNIT" 2>/dev/null || true
             systemd-run --quiet --collect --unit="$DNSMASQ_UNIT" \
-                dnsmasq --keep-in-foreground "$@" 9>&- || say "dnsmasq failed to start"
+                dnsmasq --keep-in-foreground "$@" 9>&- || die "dnsmasq failed to start"
         else
-            dnsmasq "$@" --pid-file="$PIDFILE" 9>&-  # don't hand dnsmasq the lock
+            stop_pidfile_dnsmasq
+            dnsmasq "$@" --pid-file="$PIDFILE" 9>&- || die "dnsmasq failed to start"  # don't hand dnsmasq the lock
         fi
     else
         say "dnsmasq missing: set the PC's address to $PC_IP/30 by hand (apt install dnsmasq-base)"
@@ -222,10 +277,7 @@ down() {
     need_root
     lock
     systemctl stop "$DNSMASQ_UNIT" 2>/dev/null || true
-    if [ -f "$PIDFILE" ]; then
-        kill "$(cat "$PIDFILE")" 2>/dev/null || true
-        rm -f "$PIDFILE"
-    fi
+    stop_pidfile_dnsmasq
     ip link del "$BRIDGE" 2>/dev/null || true
     [ -d "$G" ] || { say "already down"; return 0; }
     cd "$G"

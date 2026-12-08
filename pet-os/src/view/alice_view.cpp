@@ -10,8 +10,6 @@
 #include "platform/device_status.h"
 #include "platform/jack_link.h"
 
-#include <png.h>
-
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -47,19 +45,6 @@ constexpr SlotCopy kSlotCopy[model::kChipCount] = {
     {"Play your RomM library on the PET", "Library: RomM", "save sync ready"},
     {"SSH bookmarks over Tailscale", "Hosts: 6 bookmarks", "tailnet connected"},
 };
-
-// Expands a palette-indexed bitmap into ARGB8888 (LVGL byte order: B, G, R, A).
-void fill_bitmap(std::vector<uint8_t>& out, const model::IndexedBitmap& bitmap) {
-    const size_t count = static_cast<size_t>(bitmap.width) * bitmap.height;
-    out.assign(count * 4, 0xff);
-    for (size_t i = 0; i < count; ++i) {
-        const uint8_t index = bitmap.pixels[i];
-        const model::PaletteRgb& color = bitmap.palette[index < bitmap.palette_size ? index : 0];
-        out[i * 4] = color.b;
-        out[i * 4 + 1] = color.g;
-        out[i * 4 + 2] = color.r;
-    }
-}
 
 } // namespace
 
@@ -283,6 +268,26 @@ AliceView::AliceView(lv_obj_t* root, const AliceFonts& fonts, const std::filesys
     }
 }
 
+AliceView::~AliceView() {
+    for (auto& cv : chip_views_) {
+        cv.reset();
+    }
+    if (!lv_is_initialized()) return;
+    const auto del = [](lv_obj_t*& obj) {
+        if (obj) {
+            lv_obj_delete(obj);
+            obj = nullptr;
+        }
+    };
+    del(volume_osd_);
+    del(sleep_overlay_);
+    del(netscan_);
+    del(slotted_);
+    del(folder_);
+    del(home_);
+    del(boot_);
+}
+
 void AliceView::update_volume_osd(uint32_t now_ms) {
     if (!volume_osd_ || volume_path_.empty()) return;
     struct stat st {};
@@ -296,6 +301,7 @@ void AliceView::update_volume_osd(uint32_t now_ms) {
             lv_bar_set_value(volume_bar_, muted ? 0 : percent, LV_ANIM_OFF);
             lv_label_set_text(volume_label_, muted ? "MUTE" : ("VOL " + std::to_string(percent)).c_str());
             lv_obj_remove_flag(volume_osd_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(volume_osd_);
             LOG_INFO("volume osd {}{}", percent, muted ? " muted" : "");
             volume_hide_at_ms_ = now_ms + kVolumeOsdMs;
             volume_shown_ = true;
@@ -308,32 +314,13 @@ void AliceView::update_volume_osd(uint32_t now_ms) {
 }
 
 void AliceView::add_chip_view(size_t index, std::unique_ptr<ChipView> chip_view) {
-    if (index >= chip_views_.size() || !chip_view) {
+    if (index >= chip_views_.size() || !chip_view || !chip_view->screen()) {
         return;
     }
     lv_obj_add_flag(chip_view->screen(), LV_OBJ_FLAG_HIDDEN);
     chip_views_[index] = std::move(chip_view);
     lv_obj_move_foreground(sleep_overlay_);
     rendered_revision_ = UINT32_MAX;
-}
-
-lv_obj_t* AliceView::make_bitmap(lv_obj_t* parent, size_t slot, const model::IndexedBitmap& bitmap, int x, int y) {
-    fill_bitmap(pixels_[slot], bitmap);
-    lv_image_dsc_t& desc = descriptors_[slot];
-    desc = lv_image_dsc_t{};
-    desc.header.magic = LV_IMAGE_HEADER_MAGIC;
-    desc.header.cf = LV_COLOR_FORMAT_ARGB8888;
-    desc.header.w = static_cast<uint32_t>(bitmap.width);
-    desc.header.h = static_cast<uint32_t>(bitmap.height);
-    desc.header.stride = static_cast<uint32_t>(bitmap.width * 4);
-    desc.data_size = static_cast<uint32_t>(pixels_[slot].size());
-    desc.data = pixels_[slot].data();
-
-    lv_obj_t* image = lv_image_create(parent);
-    lv_image_set_src(image, &desc);
-    lv_image_set_antialias(image, false);
-    lv_obj_set_pos(image, x, y);
-    return image;
 }
 
 lv_obj_t* AliceView::make_image(lv_obj_t* parent, const ImageAsset& asset, int x, int y) {
@@ -373,7 +360,6 @@ void AliceView::load_chip_art(const std::filesystem::path& dir) {
         }
     }
     load_png(dir / "icon-check.png", icon_check_);
-    load_png(dir / "icon-bolt.png", icon_bolt_);
 }
 
 // Positions are the mockup's PET-screen coordinates minus the 17px top bar.
@@ -429,8 +415,13 @@ void AliceView::render(const viewmodel::AliceViewModel& vm) {
     if (vm.revision() == rendered_revision_) {
         return;
     }
+    const bool entering_home =
+        vm.screen() == viewmodel::Screen::Home && rendered_screen_ != viewmodel::Screen::Home;
     rendered_revision_ = vm.revision();
     rendered_screen_ = vm.screen();
+    if (entering_home) {
+        force_clock_refresh_ = true;
+    }
 
     const auto show = [](lv_obj_t* obj, bool visible) {
         if (visible) {
@@ -484,42 +475,59 @@ void AliceView::render_chat(const viewmodel::AliceViewModel& vm) {
     };
     const auto state = vm.chat_state();
     const bool greeting = state == viewmodel::ChatState::Greeting;
-    set_hidden(bubble_greeting_, !greeting);
-    set_hidden(bubble_greeting_icon_, !greeting);
-    set_hidden(bubble_chat_, greeting);
+    const size_t pages = greeting || state == viewmodel::ChatState::Thinking ? 1 : vm.bubble_pages();
+    const size_t page = pages > 1 ? vm.bubble_page() : 0;
 
+    std::string bubble_text;
     if (state == viewmodel::ChatState::Thinking) {
         static const char* kDots[] = {"thinking", "thinking.", "thinking..", "thinking..."};
-        lv_label_set_text(bubble_chat_, kDots[vm.thinking_dots() & 3]);
-        lv_obj_set_style_text_color(bubble_chat_, lv_color_hex(kGridBlue), 0);
+        bubble_text = kDots[vm.thinking_dots() & 3];
     } else if (!greeting) {
-        std::string joined;
         for (const auto& line : vm.bubble_page_lines()) {
-            if (!joined.empty()) joined += '\n';
-            joined += line;
+            if (!bubble_text.empty()) bubble_text += '\n';
+            bubble_text += line;
         }
-        lv_label_set_text(bubble_chat_, joined.c_str());
-        lv_obj_set_style_text_color(bubble_chat_,
-                                    lv_color_hex(state == viewmodel::ChatState::Error ? 0xb3263c : kPanelBlue), 0);
     }
 
-    const size_t pages = greeting || state == viewmodel::ChatState::Thinking ? 1 : vm.bubble_pages();
-    set_hidden(bubble_page_tag_, pages <= 1);
-    if (pages > 1) {
-        const bool more = vm.bubble_page() + 1 < pages;
-        lv_label_set_text_fmt(bubble_page_label_, "%zu/%zu %s", vm.bubble_page() + 1, pages, more ? "↓" : "↑");
-        lv_obj_update_layout(bubble_page_tag_);
-        lv_obj_set_pos(bubble_page_tag_, 124 + 188 - 8 - lv_obj_get_width(bubble_page_tag_), 24 + 74 - 3);
+    if (!chat_rendered_ || state != chat_state_) {
+        set_hidden(bubble_greeting_, !greeting);
+        set_hidden(bubble_greeting_icon_, !greeting);
+        set_hidden(bubble_chat_, greeting);
+        if (!greeting) {
+            const uint32_t color = state == viewmodel::ChatState::Thinking ? kGridBlue
+                                 : state == viewmodel::ChatState::Error    ? 0xb3263c
+                                                                           : kPanelBlue;
+            lv_obj_set_style_text_color(bubble_chat_, lv_color_hex(color), 0);
+        }
     }
+    if (!greeting && (!chat_rendered_ || state != chat_state_ || bubble_text != chat_text_)) {
+        lv_label_set_text(bubble_chat_, bubble_text.c_str());
+    }
+    if (!chat_rendered_ || pages != chat_pages_ || page != chat_page_) {
+        set_hidden(bubble_page_tag_, pages <= 1);
+        if (pages > 1) {
+            const bool more = page + 1 < pages;
+            lv_label_set_text_fmt(bubble_page_label_, "%zu/%zu %s", page + 1, pages, more ? "↓" : "↑");
+            lv_obj_update_layout(bubble_page_tag_);
+            lv_obj_set_pos(bubble_page_tag_, 124 + 188 - 8 - lv_obj_get_width(bubble_page_tag_), 24 + 74 - 3);
+        }
+    }
+    chat_state_ = state;
+    chat_page_ = page;
+    chat_pages_ = pages;
+    chat_text_ = std::move(bubble_text);
 
-    const bool typing = !vm.input().empty();
-    set_hidden(prompt_idle_, typing);
-    set_hidden(prompt_idle_icon_, typing);
-    set_hidden(prompt_input_, !typing);
-    if (typing) {
+    const std::string& input = vm.input();
+    const bool typing = !input.empty();
+    if (!chat_rendered_ || typing != chat_typing_) {
+        set_hidden(prompt_idle_, typing);
+        set_hidden(prompt_idle_icon_, typing);
+        set_hidden(prompt_input_, !typing);
+        chat_typing_ = typing;
+    }
+    if (typing && (!chat_rendered_ || input != chat_input_)) {
         // Show the tail that fits: 320 - 126 px at 7 px per glyph, minus "> " and the cursor.
         constexpr size_t kVisible = 25;
-        const std::string& input = vm.input();
         std::vector<size_t> starts;
         for (size_t i = 0; i < input.size(); ++i) {
             if ((static_cast<unsigned char>(input[i]) & 0xC0) != 0x80) starts.push_back(i);
@@ -528,6 +536,8 @@ void AliceView::render_chat(const viewmodel::AliceViewModel& vm) {
         const std::string shown = std::string(from > 0 ? "<" : ">") + " " + input.substr(from) + "_";
         lv_label_set_text(prompt_input_, shown.c_str());
     }
+    chat_input_ = input;
+    chat_rendered_ = true;
 }
 
 void AliceView::render_netscan(const viewmodel::AliceViewModel& vm) {
@@ -550,9 +560,11 @@ void AliceView::render_netscan(const viewmodel::AliceViewModel& vm) {
     lv_obj_clean(netscan_rows_);
     constexpr int kRowH = 15;
     constexpr size_t kNameCols = 18;
-    for (size_t i = 0; i < hosts.size() && i < 8; ++i) {
+    constexpr size_t kVisibleHosts = 8;
+    const size_t first = vm.selected_host() >= kVisibleHosts ? vm.selected_host() - (kVisibleHosts - 1) : 0;
+    for (size_t i = first; i < hosts.size() && i < first + kVisibleHosts; ++i) {
         const auto& h = hosts[i];
-        const int y = static_cast<int>(i) * kRowH;
+        const int y = static_cast<int>(i - first) * kRowH;
         if (i == vm.selected_host()) {
             lv_obj_t* hl = box(netscan_rows_, 4, y, 262, kRowH, kEdgeBlue);
             lv_obj_set_style_bg_opa(hl, LV_OPA_50, 0);
@@ -564,9 +576,7 @@ void AliceView::render_netscan(const viewmodel::AliceViewModel& vm) {
         lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
 
         // "Mac mini ........." padded with dot leaders to a fixed column (monospace).
-        std::string name = h.name.substr(0, kNameCols - 2) + " ";
-        while (name.size() < kNameCols) name += '.';
-        text(netscan_rows_, name.c_str(), fonts_.small, kScreenText, 20, y + 1);
+        text(netscan_rows_, dot_leader(h.name, kNameCols), fonts_.small, kScreenText, 20, y + 1);
         const int status_x = 20 + static_cast<int>(kNameCols + 1) * 7;
         text(netscan_rows_, status, fonts_.small, color, status_x, y + 1);
         if (h.latency_ms >= 0 && h.state != viewmodel::HostState::Checking) {
@@ -606,10 +616,15 @@ void AliceView::render_netscan(const viewmodel::AliceViewModel& vm) {
 }
 
 void AliceView::update_clock() {
-    const uint32_t tick = lv_tick_get();
-    if (status_read_once_ && lv_tick_diff(tick, last_clock_ms_) < 1000) {
+    if (!home_ || lv_obj_has_flag(home_, LV_OBJ_FLAG_HIDDEN)) {
         return;
     }
+    const uint32_t tick = lv_tick_get();
+    const bool force = force_clock_refresh_;
+    if (!force && status_read_once_ && lv_tick_diff(tick, last_clock_ms_) < 1000) {
+        return;
+    }
+    force_clock_refresh_ = false;
     last_clock_ms_ = tick;
     const std::time_t now = std::time(nullptr);
     std::tm local{};
@@ -623,7 +638,7 @@ void AliceView::update_clock() {
 
     // Real battery percentage on device; desktop reports no battery, so it shows "--%".
     // TODO: desktop battery readout (no /sys/class/power_supply on macOS).
-    if (status_read_once_ && lv_tick_diff(tick, last_status_ms_) < kStatusPollMs) {
+    if (!force && status_read_once_ && lv_tick_diff(tick, last_status_ms_) < kStatusPollMs) {
         return;
     }
     status_read_once_ = true;

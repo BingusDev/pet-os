@@ -1051,11 +1051,11 @@ void test_pc_input_reaches_open_chip() {
         CHECK(probe.text == "hi");
         CHECK(pointers == 2);
         CHECK(!vm.sleeping() && vm.active_chip() == &probe);
-        // That ESC (right click) left the chip on the PET; the PC's chip came back
-        // up and the next key still reaches it.
+        // ESC (right click) at top level stays in the PC's chip without a
+        // destructive leave()/enter() cycle, and the next key still reaches it.
         jack.on_line(R"({"t":"key","k":"Down"})");
         viewmodel::drain_pc_requests(vm, pointer);
-        CHECK(vm.active_chip() == &probe && probe.keys.size() == 9 && probe.entered == 2);
+        CHECK(vm.active_chip() == &probe && probe.keys.size() == 9 && probe.entered == 1);
     }
 }
 
@@ -1861,6 +1861,183 @@ void test_navi_identity() {
     model::set_navi({});
 }
 
+void test_audit_regressions() {
+    // 1. AliceViewModel::wrap(text, 0) & chip_index(nullptr).
+    CHECK(viewmodel::AliceViewModel::wrap("hello world", 0).empty());
+    CHECK(model::chip_index(nullptr) == model::kChipCount);
+
+    // 2. JSON surrogate validation and RFC 8259 number rejection.
+    {
+        platform::json::Value v;
+        CHECK(!platform::json::parse(R"("\uD800\u0041")", v));
+        CHECK(!platform::json::parse("NaN", v));
+        CHECK(!platform::json::parse("Infinity", v));
+        CHECK(!platform::json::parse("-Infinity", v));
+        CHECK(!platform::json::parse("+1", v));
+        CHECK(platform::json::parse(R"("\uD83D\uDE00")", v) && v.str() == "\xF0\x9F\x98\x80");
+    }
+
+    // 3. clock_sync rejects short month prefixes and out-of-range H/M/S.
+    CHECK(platform::clock_sync::parse_http_date("Sun, 22 J 2026 02:19:22 GMT") == 0);
+    CHECK(platform::clock_sync::parse_http_date("Sun, 22 Nov 2026 25:19:22 GMT") == 0);
+    CHECK(platform::clock_sync::parse_http_date("Sun, 22 Nov 2026 02:99:22 GMT") == 0);
+    CHECK(platform::clock_sync::parse_http_date("Sun, 22 Nov 2026 02:19:22 GMT") == 1795313962);
+
+    // 4. pet_config case-insensitive booleans & port validation.
+    {
+        const auto tmp = std::filesystem::temp_directory_path() / "pet-os-cfg-audit.conf";
+        {
+            std::ofstream out(tmp);
+            out << "[jackin]\nask_on_pet = ON\nreports = OFF\nport = nope\nmedia_port = 65535\n";
+        }
+        model::PetConfig cfg;
+        std::vector<std::string> warnings;
+        CHECK(model::load_pet_config(tmp.string(), cfg, &warnings));
+        CHECK(cfg.jack_pc_ask == true);
+        CHECK(cfg.jack_reports == false);
+        CHECK(cfg.jack_port == 7341);
+        CHECK(cfg.jack_media_port == 7344);
+        CHECK(!warnings.empty());
+        std::filesystem::remove(tmp);
+    }
+
+    // 5. TerminalChip strips bidi overrides, zero-width chars, and C1 controls from suggested commands.
+    {
+        model::PetConfig cfg;
+        cfg.bookmarks.push_back({"box", "me@127.0.0.1", "test", 22});
+        cfg.bridge_url = "http://127.0.0.1:9";
+        viewmodel::chips::TerminalChip term(cfg);
+        term.handle_char("a");
+        term.handle_char("x");
+        term.handle_key(viewmodel::Key::Enter);
+        const std::string dirty = std::string("ls ") + "\xE2\x80\xAE" + "\xE2\x80\x8B" + "\xC2\x9B" + "-la";
+        viewmodel::chips::BridgeReply r;
+        r.ok = true;
+        r.reply = "List files.\nCMD: " + dirty;
+        term.on_ask_reply(r);
+        CHECK(term.ask_command() == "ls -la");
+    }
+
+    // 6. ir::parse_ir_ctl skips '#' comments without truncating the signal.
+    {
+        const auto sig = viewmodel::chips::ir::parse_ir_ctl("# header comment\npulse 9000\n# mid comment\nspace 4500\npulse 560\n");
+        CHECK(sig.size() == 3 && sig[0] == 9000 && sig[1] == 4500 && sig[2] == 560);
+    }
+
+    // 7. VtScreen handles multi-param DEC private modes (e.g. ESC[?1049;25l).
+    {
+        viewmodel::chips::VtScreen vt(10, 4);
+        vt.feed("hi\x1b[?1049;25l");
+        CHECK(!vt.cursor_visible());
+    }
+
+    // 8. RemoteChip macro with step=wait|0 does not hang.
+    {
+        const auto dir = std::filesystem::temp_directory_path() / "pet-os-remote-audit";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        {
+            std::ofstream out(dir / "quick.macro");
+            out << "name=Quick\nstep=wait|0\n";
+        }
+        model::PetConfig cfg;
+        cfg.remote_dir = dir.string();
+        cfg.ir_send_device = "/dev/null";
+        viewmodel::chips::RemoteChip remote(cfg);
+        remote.enter();
+        remote.handle_char("m");
+        remote.handle_key(viewmodel::Key::Enter);
+        CHECK(remote.view() == viewmodel::chips::RemoteChip::View::MacroRun);
+        CHECK(remote.macro_done());
+        std::filesystem::remove_all(dir);
+    }
+
+    // 9. JackInChip rejects pre-hello messages, forgets trust by token even after rename,
+    //    and [K] revocation blocks trusted PC chat.
+    {
+        const auto dir = std::filesystem::temp_directory_path() / "pet-os-jack-audit";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        model::PetConfig cfg;
+        cfg.jack_state_dir = dir.string();
+        cfg.jack_gadget_up.clear();
+        cfg.jack_gadget_down.clear();
+        cfg.jack_pc_ask = true;
+        cfg.bridge_url = "http://127.0.0.1:9";
+        viewmodel::chips::JackInChip jack(cfg);
+        jack.capture_sent = true;
+
+        // Pre-hello messages must be ignored.
+        jack.on_line(R"({"t":"state","full":true,"input":true,"net":true})");
+        jack.on_line(R"({"t":"open","chip":"terminal"})");
+        std::string opened;
+        CHECK(!jack.connected() && !jack.take_open(opened) && !jack.sharing());
+
+        // Trust PC A, then reconnect with same token under a DIFFERENT hostname and forget it.
+        jack.on_line(R"({"t":"hello","host":"PC-A","os":"Win 11","user":"u"})");
+        jack.handle_char("t");
+        jack.handle_char("t");
+        auto trusted = viewmodel::chips::jack_store::load_trusted(dir.string());
+        CHECK(trusted.size() == 1);
+        const std::string tok = trusted[0].token;
+
+        // Revoking [K] must block chat even when trusted.
+        jack.on_line(std::string(R"({"t":"hello","host":"PC-RENAMED","os":"Win 11","user":"u","trust":")") + tok + "\"}");
+        CHECK(jack.trusted() && jack.pc_control());
+        jack.handle_char("k");
+        CHECK(!jack.pc_control());
+        jack.sent.clear();
+        jack.on_line(R"({"t":"chat","text":"hello"})");
+        CHECK(jack.pc_wants() == "control" && !jack.alice_waiting());
+
+        // [T][T] forgets the token even though hostname changed from PC-A to PC-RENAMED.
+        jack.handle_char("t");
+        jack.handle_char("t");
+        CHECK(!jack.trusted() && viewmodel::chips::jack_store::load_trusted(dir.string()).empty());
+        std::filesystem::remove_all(dir);
+    }
+
+    // 10. LineServer delivers final newline-terminated line on clean EOF.
+    {
+        platform::jack::LineServer srv;
+        int port = 0;
+        for (int p = 38400; p < 38500; ++p) {
+            if (srv.listen("127.0.0.1", p).empty()) {
+                port = p;
+                break;
+            }
+        }
+        CHECK(port > 0);
+        if (port > 0) {
+            const int c = ::socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = htons(static_cast<uint16_t>(port));
+            CHECK(::connect(c, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+            bool accepted = false;
+            for (int i = 0; i < 20 && !accepted; ++i) {
+                accepted = srv.poll().connected;
+                if (!accepted) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            CHECK(accepted);
+            const char msg[] = "{\"t\":\"bye\"}\n";
+            CHECK(::send(c, msg, sizeof(msg) - 1, 0) == static_cast<ssize_t>(sizeof(msg) - 1));
+            ::close(c);
+            std::vector<std::string> got;
+            bool saw_disc = false;
+            for (int i = 0; i < 20 && !saw_disc; ++i) {
+                const auto p = srv.poll();
+                for (const auto& l : p.lines) got.push_back(l);
+                if (p.disconnected) saw_disc = true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            CHECK(got.size() == 1 && got[0] == R"({"t":"bye"})");
+            CHECK(saw_disc);
+        }
+    }
+}
+
 int main() {
     // Nothing here may write to the real home folder (Jack In reports, trusted PCs).
     const std::filesystem::path home = std::filesystem::temp_directory_path() / "pet-os-tests-home";
@@ -1917,6 +2094,7 @@ int main() {
         {"jack_line_server", test_jack_line_server},
         {"jack_relay", test_jack_relay},
         {"http_status_line", test_http_status_line},
+        {"audit_regressions", test_audit_regressions},
     };
     for (const auto& [name, fn] : tests) {
         const int before = g_failures;

@@ -121,6 +121,8 @@ private:
     std::string status_;
     bool status_error_{false};
     bool sending_{false};
+    bool send_busy_{false};
+    size_t send_generation_{0};
     bool loaded_{false};
 
     LearnState learn_state_{LearnState::Listening};

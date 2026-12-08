@@ -3,7 +3,9 @@
  */
 
 #include "process.h"
+#include "platform/jack_link.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -31,6 +33,17 @@ namespace {
 // Between fork() and exec() the child of a multithreaded process may only make
 // async-signal-safe calls: another thread could have held the malloc lock at fork
 // time. So argv, envp and the /dev/null descriptor are all prepared before fork().
+
+int make_pipe_cloexec(int fds[2]) {
+#ifdef __linux__
+    return ::pipe2(fds, O_CLOEXEC);
+#else
+    if (::pipe(fds) != 0) return -1;
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    return 0;
+#endif
+}
 
 std::vector<char*> c_argv(const std::vector<std::string>& argv) {
     std::vector<char*> out;
@@ -61,6 +74,18 @@ std::vector<std::string> env_with(const std::vector<std::string>& overrides) {
     }
     out.insert(out.end(), overrides.begin(), overrides.end());
     return out;
+}
+
+std::vector<std::string> proxy_env_overrides() {
+    const std::string proxy = platform::jack::proxy_url();
+    if (proxy.empty()) return {};
+    return {
+        "http_proxy=" + proxy,
+        "https_proxy=" + proxy,
+        "HTTP_PROXY=" + proxy,
+        "HTTPS_PROXY=" + proxy,
+        "no_proxy=localhost,127.0.0.1,10.55.0.1,.ts.net,100.64.0.0/10,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+    };
 }
 
 } // namespace
@@ -101,9 +126,16 @@ std::string expand_home(const std::string& path) {
 pid_t spawn(const std::vector<std::string>& argv, const std::string& stdin_text) {
     if (argv.empty()) return -1;
     auto args = c_argv(argv);
+    const auto proxy_overrides = proxy_env_overrides();
+    std::vector<std::string> child_env;
+    std::vector<char*> child_envp;
+    if (!proxy_overrides.empty()) {
+        child_env = env_with(proxy_overrides);
+        child_envp = c_argv(child_env);
+    }
     const int devnull = null_fd();
     int in_pipe[2] = {-1, -1};
-    if (!stdin_text.empty() && pipe(in_pipe) != 0) return -1;
+    if (!stdin_text.empty() && make_pipe_cloexec(in_pipe) != 0) return -1;
     const pid_t pid = fork();
     if (pid < 0) {
         if (in_pipe[0] >= 0) {
@@ -123,15 +155,36 @@ pid_t spawn(const std::vector<std::string>& argv, const std::string& stdin_text)
         }
         redirect_to_null(devnull, 1);
         redirect_to_null(devnull, 2);
+        if (!child_envp.empty()) environ = child_envp.data();
         execvp(args[0], args.data());
         _exit(127);
     }
+    (void)setpgid(pid, pid);
     if (in_pipe[0] >= 0) {
         ::close(in_pipe[0]);
-        // Small payloads (a reply for TTS) fit the pipe buffer; a short write is acceptable.
-        // A child that died early gives EPIPE here (SIGPIPE is ignored app-wide).
-        const ssize_t written = ::write(in_pipe[1], stdin_text.data(), stdin_text.size());
-        (void)written;
+        const int fl = fcntl(in_pipe[1], F_GETFL, 0);
+        if (fl >= 0) fcntl(in_pipe[1], F_SETFL, fl | O_NONBLOCK);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        size_t off = 0;
+        while (off < stdin_text.size()) {
+            const ssize_t n = ::write(in_pipe[1], stdin_text.data() + off, stdin_text.size() - off);
+            if (n > 0) {
+                off += static_cast<size_t>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now()).count();
+                if (left <= 0) break;
+                pollfd pfd{in_pipe[1], POLLOUT, 0};
+                const int rc = poll(&pfd, 1, static_cast<int>(left));
+                if (rc < 0 && errno == EINTR) continue;
+                if (rc <= 0) break;
+                continue;
+            }
+            break;
+        }
         ::close(in_pipe[1]);
     }
     return pid;
@@ -140,7 +193,10 @@ pid_t spawn(const std::vector<std::string>& argv, const std::string& stdin_text)
 bool alive(pid_t pid, int* exit_status) {
     if (pid <= 0) return false;
     int status = 0;
-    const pid_t r = waitpid(pid, &status, WNOHANG);
+    pid_t r;
+    do {
+        r = waitpid(pid, &status, WNOHANG);
+    } while (r < 0 && errno == EINTR);
     if (r == 0) return true;
     if (exit_status) *exit_status = r == pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     return false;
@@ -148,16 +204,23 @@ bool alive(pid_t pid, int* exit_status) {
 
 int stop(pid_t pid, int sig, int wait_ms) {
     if (pid <= 0) return -1;
+    kill(-pid, sig);
     kill(pid, sig);
     int status = 0;
-    for (int waited = 0; waited <= wait_ms; waited += 20) {
-        const pid_t r = waitpid(pid, &status, WNOHANG);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, wait_ms));
+    for (;;) {
+        pid_t r;
+        do {
+            r = waitpid(pid, &status, WNOHANG);
+        } while (r < 0 && errno == EINTR);
         if (r == pid) return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
         if (r < 0) return -1;
+        if (std::chrono::steady_clock::now() >= deadline) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
+    kill(-pid, SIGKILL);
     kill(pid, SIGKILL);
-    waitpid(pid, &status, 0);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     return -1;
 }
 
@@ -165,9 +228,16 @@ int run_capture(const std::vector<std::string>& argv, std::string& out, int time
                 size_t max_bytes) {
     if (argv.empty()) return -1;
     auto args = c_argv(argv);
+    const auto proxy_overrides = proxy_env_overrides();
+    std::vector<std::string> child_env;
+    std::vector<char*> child_envp;
+    if (!proxy_overrides.empty()) {
+        child_env = env_with(proxy_overrides);
+        child_envp = c_argv(child_env);
+    }
     const int devnull = null_fd();
     int out_pipe[2];
-    if (pipe(out_pipe) != 0) return -1;
+    if (make_pipe_cloexec(out_pipe) != 0) return -1;
     const pid_t pid = fork();
     if (pid < 0) {
         ::close(out_pipe[0]);
@@ -182,9 +252,11 @@ int run_capture(const std::vector<std::string>& argv, std::string& out, int time
         else redirect_to_null(devnull, 2);
         ::close(out_pipe[0]);
         ::close(out_pipe[1]);
+        if (!child_envp.empty()) environ = child_envp.data();
         execvp(args[0], args.data());
         _exit(127);
     }
+    (void)setpgid(pid, pid);
     ::close(out_pipe[1]);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     char buffer[4096];
@@ -203,18 +275,18 @@ int run_capture(const std::vector<std::string>& argv, std::string& out, int time
             break;
         }
         const ssize_t n = ::read(out_pipe[0], buffer, sizeof(buffer));
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         // Keep reading past the cap so the child never blocks on a full pipe.
         if (out.size() < max_bytes) out.append(buffer, std::min(static_cast<size_t>(n), max_bytes - out.size()));
     }
     ::close(out_pipe[0]);
     if (timed_out) {
-        kill(-pid, SIGKILL);
         stop(pid, SIGKILL, 200);
         return -2;
     }
     int status = 0;
-    waitpid(pid, &status, 0);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
@@ -232,7 +304,10 @@ bool PtySession::start(const std::vector<std::string>& argv, int cols, int rows,
     ws.ws_col = static_cast<unsigned short>(cols);
     ws.ws_row = static_cast<unsigned short>(rows);
     auto args = c_argv(argv);
-    const auto env = env_with({"TERM=vt100", "LANG=C.UTF-8"});
+    std::vector<std::string> overrides = {"TERM=vt100", "LANG=C.UTF-8"};
+    const auto proxy_overrides = proxy_env_overrides();
+    overrides.insert(overrides.end(), proxy_overrides.begin(), proxy_overrides.end());
+    const auto env = env_with(overrides);
     auto envp = c_argv(env);
     int master = -1;
     const pid_t pid = forkpty(&master, nullptr, nullptr, &ws);
@@ -245,7 +320,9 @@ bool PtySession::start(const std::vector<std::string>& argv, int cols, int rows,
         execvp(args[0], args.data());
         _exit(127);
     }
-    fcntl(master, F_SETFL, fcntl(master, F_GETFL) | O_NONBLOCK);
+    fcntl(master, F_SETFD, FD_CLOEXEC);
+    const int fl = fcntl(master, F_GETFL, 0);
+    if (fl >= 0) fcntl(master, F_SETFL, fl | O_NONBLOCK);
     fd_ = master;
     pid_ = pid;
     exit_status_ = -1;
@@ -261,15 +338,20 @@ bool PtySession::read(std::string& out) {
             out.append(buffer, static_cast<size_t>(n));
             continue;
         }
-        if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
         // EOF / EIO: the program exited (Linux reports EIO on the master).
-        int status = -1;
-        if (pid_ > 0 && !alive(pid_, &status)) {
-            exit_status_ = status;
-            pid_ = -1;
-        }
         ::close(fd_);
         fd_ = -1;
+        if (pid_ > 0) {
+            int status = -1;
+            if (!alive(pid_, &status)) {
+                exit_status_ = status;
+            } else {
+                exit_status_ = stop(pid_, SIGHUP, 100);
+            }
+            pid_ = -1;
+        }
         return false;
     }
     if (pid_ > 0) {
@@ -284,13 +366,22 @@ bool PtySession::read(std::string& out) {
 
 void PtySession::write(const std::string& data) {
     if (fd_ < 0) return;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
     size_t done = 0;
     while (done < data.size()) {
         const ssize_t n = ::write(fd_, data.data() + done, data.size() - done);
         if (n > 0) {
             done += static_cast<size_t>(n);
-        } else if (n < 0 && errno == EAGAIN) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            if (left <= 0) break;
+            pollfd pfd{fd_, POLLOUT, 0};
+            const int rc = poll(&pfd, 1, static_cast<int>(left));
+            if (rc < 0 && errno == EINTR) continue;
+            if (rc <= 0) break;
         } else {
             break;
         }

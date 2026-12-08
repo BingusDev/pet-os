@@ -19,7 +19,7 @@ std::string base_url(const model::PetConfig& config) {
     return url;
 }
 
-BridgeReply decode(const platform::net::HttpResponse& response) {
+BridgeReply decode(const platform::net::HttpResponse& response, bool is_voice) {
     BridgeReply out;
     if (!response.ok) {
         out.error = "Can't reach Navi (" + response.error + ").";
@@ -41,7 +41,7 @@ BridgeReply decode(const platform::net::HttpResponse& response) {
     if (!out.ok) {
         out.error = json["error"].str();
         if (out.error.empty()) out.error = "Navi bridge answered HTTP " + std::to_string(response.status) + " with no reply.";
-        if (response.status == 404) out.error = "This bridge has no voice route. Start it with bin/pet-os-bridge.sh.";
+        if (is_voice && response.status == 404) out.error = "This bridge has no voice route. Start it with bin/pet-os-bridge.sh.";
     }
     return out;
 }
@@ -78,7 +78,8 @@ BridgeReply bridge_ask(const model::PetConfig& config, const std::string& text) 
     }
     return decode(platform::net::http_post_json(base_url(config) + "/api/pet/ask",
                                                 "{\"input\":\"" + platform::net::json_escape(clip_for_bridge(text)) + "\"}",
-                                                config.bridge_token, config.bridge_timeout_s * 1000));
+                                                config.bridge_token, config.bridge_timeout_s * 1000),
+                  false);
 }
 
 BridgeReply bridge_voice(const model::PetConfig& config, const std::string& wav, const std::string& prefix) {
@@ -90,7 +91,8 @@ BridgeReply bridge_voice(const model::PetConfig& config, const std::string& wav,
     if (!prefix.empty()) headers.push_back("X-Pet-Prefix: " + platform::net::url_encode(prefix));
     // Transcription adds up to ~30 s on top of the normal ask timeout.
     return decode(platform::net::http_request("POST", base_url(config) + "/api/pet/voice", wav, headers,
-                                              (config.bridge_timeout_s + 60) * 1000));
+                                              (config.bridge_timeout_s + 60) * 1000),
+                  true);
 }
 
 } // namespace viewmodel::chips

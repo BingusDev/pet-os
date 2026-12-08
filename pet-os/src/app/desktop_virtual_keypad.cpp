@@ -502,7 +502,7 @@ void DesktopVirtualKeypad::handle_key(uint8_t key_index) {
 
     if (output != 0) {
         if (ctrl_active_ && ((output >= 'a' && output <= 'z') || (output >= 'A' && output <= 'Z'))) {
-            output = (output | 0x20U) - 'a' + 1U;
+            output = platform::kKeyCtrlBase | (output | 0x20U);
         }
         emit_recognized(output);
     }

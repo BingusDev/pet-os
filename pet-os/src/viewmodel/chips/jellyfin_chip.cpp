@@ -11,13 +11,15 @@
 #include "viewmodel/chips/jack_in_chip.h"
 #include "viewmodel/alice_viewmodel.h"
 
-#include <thread>
-#include <chrono>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <fcntl.h>
+#include <thread>
 #include <unistd.h>
 
 #ifndef APP_VERSION
@@ -83,18 +85,33 @@ JellyfinChip::JellyfinChip(model::PetConfig config) : config_(std::move(config))
     base_ = config_.jellyfin_url;
     while (!base_.empty() && base_.back() == '/') base_.pop_back();
     device_id_ = "pet-os-" + host_name();
-    ipc_path_ = "/tmp/pet-os-mpv-" + std::to_string(getpid()) + ".sock";
-    mpv_conf_path_ = "/tmp/pet-os-mpv-" + std::to_string(getpid()) + ".conf";
+    const char* runtime_dir = std::getenv("XDG_RUNTIME_DIR");
+    const std::string dir_base = (runtime_dir && *runtime_dir) ? std::string(runtime_dir) : "/tmp";
+    std::string tmpl = dir_base + "/pet-os-mpv-XXXXXX";
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    if (char* created = ::mkdtemp(buf.data())) {
+        temp_dir_ = created;
+        ipc_path_ = temp_dir_ + "/mpv.sock";
+        mpv_conf_path_ = temp_dir_ + "/mpv.conf";
+    } else {
+        ipc_path_ = "/tmp/pet-os-mpv-" + std::to_string(getpid()) + ".sock";
+        mpv_conf_path_ = "/tmp/pet-os-mpv-" + std::to_string(getpid()) + ".conf";
+    }
 }
 
 JellyfinChip::~JellyfinChip() {
+    alive_->store(false);
     if (player_ > 0) platform::proc::stop(player_, SIGTERM, 500);
     if (!pc_key_.empty() && pc_key_login_) {
         platform::net::http_request("POST", base_ + "/Sessions/Logout", "", {pc_auth_header(device_id_, pc_key_)}, 1500);
     } else if (!pc_key_.empty()) {
-        platform::net::http_request("DELETE", base_ + "/Auth/Keys/" + pc_key_, "", {auth_header()}, 1500);
+        platform::net::http_request("DELETE", base_ + "/Auth/Keys/" + platform::net::url_encode(pc_key_), "", {auth_header()},
+                                    1500);
     }
-    std::remove(mpv_conf_path_.c_str());
+    if (!mpv_conf_path_.empty()) ::unlink(mpv_conf_path_.c_str());
+    if (!ipc_path_.empty()) ::unlink(ipc_path_.c_str());
+    if (!temp_dir_.empty()) ::rmdir(temp_dir_.c_str());
 }
 
 std::string JellyfinChip::pc_auth_header(const std::string& device_id, const std::string& token) {
@@ -153,7 +170,7 @@ void JellyfinChip::load_library() {
             }
         }
         const auto response = platform::net::http_get(
-            base + "/Users/" + uid + "/Items?IncludeItemTypes=" + types +
+            base + "/Users/" + platform::net::url_encode(uid) + "/Items?IncludeItemTypes=" + types +
                 "&Recursive=true&SortBy=SortName&Fields=ProductionYear,ChildCount&EnableImages=false",
             {auth}, kTimeoutMs);
         platform::json::Value json;
@@ -170,17 +187,22 @@ void JellyfinChip::load_library() {
     touch();
 }
 
-std::vector<const JellyfinChip::Item*> JellyfinChip::library() const {
-    std::vector<const Item*> out;
-    const std::string needle = lower(search_);
-    for (const auto& item : library_) {
-        if (needle.empty() || lower(item.name).find(needle) != std::string::npos) out.push_back(&item);
+const std::vector<const JellyfinChip::Item*>& JellyfinChip::library() const {
+    if (library_dirty_) {
+        filtered_library_.clear();
+        const std::string needle = lower(search_);
+        for (const auto& item : library_) {
+            if (needle.empty() || lower(item.name).find(needle) != std::string::npos) {
+                filtered_library_.push_back(&item);
+            }
+        }
+        library_dirty_ = false;
     }
-    return out;
+    return filtered_library_;
 }
 
 void JellyfinChip::open_series() {
-    const auto visible = library();
+    const auto& visible = library();
     if (selected_ >= visible.size()) return;
     const Item* item = visible[selected_];
     series_index_ = static_cast<size_t>(item - library_.data());
@@ -198,7 +220,9 @@ void JellyfinChip::open_series() {
     const size_t gen = ++generation_;
     results_.run([base = base_, auth = auth_header(), uid = user_id_, id = item->id, gen]() {
         Result result{Result::What::Error, {}, {}, "", 0, gen};
-        const auto response = platform::net::http_get(base + "/Shows/" + id + "/Seasons?userId=" + uid, {auth}, kTimeoutMs);
+        const auto response = platform::net::http_get(
+            base + "/Shows/" + platform::net::url_encode(id) + "/Seasons?userId=" + platform::net::url_encode(uid),
+            {auth}, kTimeoutMs);
         platform::json::Value json;
         if (!response.ok || response.status != 200 || !platform::json::parse(response.body, json)) {
             result.text = "Couldn't load seasons.";
@@ -224,8 +248,9 @@ void JellyfinChip::load_episodes() {
                   season = seasons_[season_].id, gen]() {
         Result result{Result::What::Error, {}, {}, "", 0, gen};
         const auto response = platform::net::http_get(
-            base + "/Shows/" + id + "/Episodes?seasonId=" + season + "&userId=" + uid + "&EnableImages=false", {auth},
-            kTimeoutMs);
+            base + "/Shows/" + platform::net::url_encode(id) + "/Episodes?seasonId=" +
+                platform::net::url_encode(season) + "&userId=" + platform::net::url_encode(uid) + "&EnableImages=false",
+            {auth}, kTimeoutMs);
         platform::json::Value json;
         if (!response.ok || response.status != 200 || !platform::json::parse(response.body, json)) {
             result.text = "Couldn't load episodes.";
@@ -252,10 +277,11 @@ void JellyfinChip::choose(const Item& item) {
 std::string JellyfinChip::stream_url(const Item& item, long long start_ticks, bool with_key) const {
     // Server-side transcode to the panel: H.264 + AAC stereo HLS, <= width x 170.
     const std::string id = platform::net::url_encode(item.id);
-    return base_ + "/Videos/" + id + "/master.m3u8?MediaSourceId=" + id + "&DeviceId=" + device_id_ +
-           "&PlaySessionId=" + play_session_ + "&VideoCodec=h264&AudioCodec=aac&MaxWidth=" +
-           std::to_string(config_.jellyfin_width) + "&MaxHeight=170&VideoBitrate=" +
-           std::to_string(config_.jellyfin_max_bitrate) +
+    return base_ + "/Videos/" + id + "/master.m3u8?MediaSourceId=" + id +
+           "&DeviceId=" + platform::net::url_encode(device_id_) +
+           "&PlaySessionId=" + platform::net::url_encode(play_session_) +
+           "&VideoCodec=h264&AudioCodec=aac&MaxWidth=" + std::to_string(config_.jellyfin_width) +
+           "&MaxHeight=170&VideoBitrate=" + std::to_string(config_.jellyfin_max_bitrate) +
            "&AudioBitrate=64000&MaxAudioChannels=2&TranscodingMaxAudioChannels=2&SegmentContainer=ts&StartTimeTicks=" +
            std::to_string(start_ticks) +
            (with_key ? "&ApiKey=" + platform::net::url_encode(config_.jellyfin_api_key) : std::string());
@@ -263,7 +289,8 @@ std::string JellyfinChip::stream_url(const Item& item, long long start_ticks, bo
 
 std::string JellyfinChip::write_mpv_auth_config() const {
     // mpv applies http-header-fields to the playlist and every HLS segment request.
-    const int fd = ::open(mpv_conf_path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    ::unlink(mpv_conf_path_.c_str());
+    const int fd = ::open(mpv_conf_path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return "";
     // Jellyfin rejects X-Emby-Token (401); send the MediaBrowser Authorization header.
     // %len% quoting keeps mpv from parsing the quotes inside the value.
@@ -271,7 +298,11 @@ std::string JellyfinChip::write_mpv_auth_config() const {
     const std::string body = "http-header-fields=%" + std::to_string(header.size()) + "%" + header + "\n";
     const bool ok = ::write(fd, body.data(), body.size()) == static_cast<ssize_t>(body.size());
     ::close(fd);
-    return ok ? mpv_conf_path_ : "";
+    if (!ok) {
+        ::unlink(mpv_conf_path_.c_str());
+        return "";
+    }
+    return mpv_conf_path_;
 }
 
 void JellyfinChip::start_playback(long long start_ticks) {
@@ -290,7 +321,7 @@ void JellyfinChip::start_playback(long long start_ticks) {
     }
 #if USE_DESKTOP
     const std::string url = stream_url(playing_, start_ticks, false);
-    const std::string token_header = "X-Emby-Token: " + config_.jellyfin_api_key;
+    const std::string token_header = auth_header();
     // STUB: the simulator has no video output. Fetch the HLS master playlist to
     // prove the server accepted the transcode, then show the playing screen.
     results_.run([url, token_header, gen = generation_]() {
@@ -313,13 +344,24 @@ void JellyfinChip::start_playback(long long start_ticks) {
     auto argv = platform::proc::split_command(config_.jellyfin_player);
     ipc_ = !argv.empty() && argv[0].find("mpv") != std::string::npos;
     // mpv gets the API key as a header from a 0600 file, so it never shows in `ps`.
-    // Other players only accept the key in the URL.
+    // Never fall back to putting ApiKey= in mpv argv.
     const std::string auth_conf = ipc_ ? write_mpv_auth_config() : std::string();
-    if (ipc_) argv.push_back("--input-ipc-server=" + ipc_path_);
-    if (!auth_conf.empty()) argv.push_back("--include=" + auth_conf);
-    argv.push_back(stream_url(playing_, start_ticks, auth_conf.empty()));
+    if (ipc_ && auth_conf.empty()) {
+        view_ = View::Error;
+        status_ = "Couldn't write mpv auth config.";
+        touch();
+        return;
+    }
+    if (ipc_) {
+        ::unlink(ipc_path_.c_str());
+        argv.push_back("--input-ipc-server=" + ipc_path_);
+        argv.push_back("--include=" + auth_conf);
+    }
+    argv.push_back(stream_url(playing_, start_ticks, !ipc_));
     player_ = platform::proc::spawn(argv);
     if (player_ < 0) {
+        if (!mpv_conf_path_.empty()) ::unlink(mpv_conf_path_.c_str());
+        if (!ipc_path_.empty()) ::unlink(ipc_path_.c_str());
         view_ = View::Error;
         status_ = "Player failed to start. Check [jellyfin] player=.";
     } else {
@@ -331,19 +373,32 @@ void JellyfinChip::start_playback(long long start_ticks) {
 }
 
 void JellyfinChip::report(const char* endpoint, long long ticks, bool paused) {
-    const std::string body = "{\"ItemId\":\"" + playing_.id + "\",\"MediaSourceId\":\"" + playing_.id +
-                             "\",\"PlaySessionId\":\"" + play_session_ + "\",\"PositionTicks\":" + std::to_string(ticks) +
+    const std::string body = "{\"ItemId\":\"" + platform::net::json_escape(playing_.id) +
+                             "\",\"MediaSourceId\":\"" + platform::net::json_escape(playing_.id) +
+                             "\",\"PlaySessionId\":\"" + platform::net::json_escape(play_session_) +
+                             "\",\"PositionTicks\":" + std::to_string(ticks) +
                              ",\"IsPaused\":" + (paused ? "true" : "false") +
-                             ",\"PlayMethod\":\"" + play_method_ + "\",\"CanSeek\":true}";
+                             ",\"PlayMethod\":\"" + platform::net::json_escape(play_method_) + "\",\"CanSeek\":true}";
     const std::string url = base_ + endpoint;
     const std::string auth = auth_header();
     const bool stopped = std::string(endpoint) == "/Sessions/Playing/Stopped";
-    const std::string cleanup = base_ + "/Videos/ActiveEncodings?DeviceId=" + device_id_ + "&PlaySessionId=" + play_session_;
+    const std::string cleanup = base_ + "/Videos/ActiveEncodings?DeviceId=" + platform::net::url_encode(device_id_) +
+                                "&PlaySessionId=" + platform::net::url_encode(play_session_);
     results_.run([url, body, auth, stopped, cleanup]() {
         platform::net::http_request("POST", url, body, {auth, "Content-Type: application/json"}, kTimeoutMs);
         if (stopped) platform::net::http_request("DELETE", cleanup, "", {auth}, kTimeoutMs);
         return Result{Result::What::Position, {}, {}, "", -1, 0};
     });
+}
+
+void JellyfinChip::sync_position_to_lists() {
+    playing_.position_ticks = position_ticks_;
+    for (auto& e : episodes_) {
+        if (e.id == playing_.id) e.position_ticks = position_ticks_;
+    }
+    for (auto& e : library_) {
+        if (e.id == playing_.id) e.position_ticks = position_ticks_;
+    }
 }
 
 void JellyfinChip::stop_playback() {
@@ -357,12 +412,17 @@ void JellyfinChip::stop_playback() {
         if (ipc_) mpv(R"({"command":["quit"]})");
         platform::proc::stop(player_, SIGTERM, 1500);
         player_ = -1;
+        if (!mpv_conf_path_.empty()) ::unlink(mpv_conf_path_.c_str());
+        if (!ipc_path_.empty()) ::unlink(ipc_path_.c_str());
         report("/Sessions/Playing/Stopped", position_ticks_, false);
-        playing_.position_ticks = position_ticks_;
+        sync_position_to_lists();
     } else {
+        if (!mpv_conf_path_.empty()) ::unlink(mpv_conf_path_.c_str());
+        if (!ipc_path_.empty()) ::unlink(ipc_path_.c_str());
 #if USE_DESKTOP
         // Stub never started a session; just release the server-side transcode.
-        const std::string cleanup = base_ + "/Videos/ActiveEncodings?DeviceId=" + device_id_ + "&PlaySessionId=" + play_session_;
+        const std::string cleanup = base_ + "/Videos/ActiveEncodings?DeviceId=" + platform::net::url_encode(device_id_) +
+                                    "&PlaySessionId=" + platform::net::url_encode(play_session_);
         results_.run([cleanup, auth = auth_header()]() {
             platform::net::http_request("DELETE", cleanup, "", {auth}, kTimeoutMs);
             return Result{Result::What::Position, {}, {}, "", -1, 0};
@@ -398,12 +458,14 @@ bool JellyfinChip::handle_key(Key key) {
         if (searching_) {
             if (key == Key::Escape) {
                 search_.clear();
+                library_dirty_ = true;
                 searching_ = false;
                 selected_ = 0;
             } else if (key == Key::Enter) {
                 searching_ = false;
             } else if (key == Key::Backspace && !search_.empty()) {
                 utf8_drop_last(search_);
+                library_dirty_ = true;
                 selected_ = 0;
             }
             touch();
@@ -412,6 +474,7 @@ bool JellyfinChip::handle_key(Key key) {
         if (key == Key::Escape) {
             if (search_.empty()) return false;
             search_.clear();  // Esc clears a filter before it leaves the chip
+            library_dirty_ = true;
             selected_ = 0;
         } else if (key == Key::Up && selected_ > 0) {
             --selected_;
@@ -427,6 +490,7 @@ bool JellyfinChip::handle_key(Key key) {
             library_.clear();
             selected_ = 0;
             search_.clear();
+            library_dirty_ = true;
             load_library();
         }
         touch();
@@ -490,7 +554,10 @@ bool JellyfinChip::handle_key(Key key) {
 void JellyfinChip::handle_char(const std::string& utf8) {
     if (view_ == View::Library) {
         if (searching_) {
-            if (search_.size() < 24) search_ += utf8;
+            if (search_.size() < 24) {
+                search_ += utf8;
+                library_dirty_ = true;
+            }
             selected_ = 0;
             touch();
         } else if (utf8 == "/") {
@@ -512,7 +579,7 @@ void JellyfinChip::handle_char(const std::string& utf8) {
 
 void JellyfinChip::on_result(Result result) {
     if (result.what == Result::What::Position) {
-        if (result.seconds >= 0 && view_ == View::Playing) {
+        if (result.seconds >= 0 && view_ == View::Playing && !pc_playing_ && result.generation == generation_) {
             position_ticks_ = start_ticks_ + static_cast<long long>(result.seconds * kTicksPerSecond);
             touch();
         }
@@ -526,6 +593,7 @@ void JellyfinChip::on_result(Result result) {
         case Result::What::Library:
             user_id_ = result.text;
             library_ = std::move(result.items);
+            library_dirty_ = true;
             selected_ = std::min(selected_, library_.empty() ? 0 : library_.size() - 1);
             view_ = View::Library;
             break;
@@ -565,11 +633,13 @@ void JellyfinChip::on_result(Result result) {
             const std::string url = pc_link::relay_file(result.text, {auth_header()}, result.name);
             if (url.empty()) {
                 revoke_key(result.key, result.key_login);
+                revoke_pc_key();
                 pc_playing_ = false;
                 view_ = View::Error;
                 status_ = "Couldn't start the media relay for the PC.";
                 break;
             }
+            revoke_pc_key();
             pc_direct_ = result.direct;
             pc_key_ = result.key;
             pc_key_login_ = result.key_login;
@@ -595,6 +665,7 @@ void JellyfinChip::on_result(Result result) {
             break;
         }
         case Result::What::Error:
+            revoke_pc_key();
             pc_playing_ = false;
             view_ = View::Error;
             status_ = result.text;
@@ -620,13 +691,16 @@ void JellyfinChip::tick(uint32_t elapsed_ms) {
         return;
     }
     if (view_ == View::Playing && player_ > 0) {
-        play_ms_ += elapsed_ms;
+        if (!paused_) play_ms_ += elapsed_ms;
         poll_ms_ += elapsed_ms;
         report_ms_ += elapsed_ms;
         if (!platform::proc::alive(player_)) {
             player_ = -1;
+            if (!mpv_conf_path_.empty()) ::unlink(mpv_conf_path_.c_str());
+            if (!ipc_path_.empty()) ::unlink(ipc_path_.c_str());
             // Player quit by itself (end of file / error): report where it stopped.
             report("/Sessions/Playing/Stopped", position_ticks_, false);
+            sync_position_to_lists();
             view_ = return_view_;
             touch();
             return;
@@ -634,10 +708,10 @@ void JellyfinChip::tick(uint32_t elapsed_ms) {
         if (poll_ms_ >= kPollMs) {
             poll_ms_ = 0;
             if (ipc_) {
-                results_.run([path = ipc_path_]() {
+                results_.run([path = ipc_path_, gen = generation_]() {
                     double seconds = -1;
                     platform::mpv::time_pos(path, seconds);
-                    return Result{Result::What::Position, {}, {}, "", seconds, 0};
+                    return Result{Result::What::Position, {}, {}, "", seconds, gen};
                 });
             } else if (!paused_) {
                 position_ticks_ = start_ticks_ + static_cast<long long>(play_ms_) * (kTicksPerSecond / 1000);
@@ -665,7 +739,7 @@ void JellyfinChip::start_pc_playback(long long start_ticks) {
     report_ms_ = 0;
     results_.run([base = base_, auth = auth_header(), uid = user_id_, item = playing_.id, device = device_id_,
                   session = play_session_, start_ticks, gen = generation_, offer_key = config_.jellyfin_pc_direct,
-                  pc_user = config_.jellyfin_pc_user, pc_password = config_.jellyfin_pc_password]() {
+                  pc_user = config_.jellyfin_pc_user, pc_password = config_.jellyfin_pc_password, alive = alive_]() {
         Result result{Result::What::Error, {}, {}, "", 0, gen};
         const auto response = platform::net::http_get(
             base + "/Users/" + platform::net::url_encode(uid) + "/Items/" + platform::net::url_encode(item), {auth}, kTimeoutMs);
@@ -694,24 +768,33 @@ void JellyfinChip::start_pc_playback(long long start_ticks) {
         // an administrator key), so by default none is made and the PC only gets
         // the PET's relay URL. A key lives only while the video plays: the PET
         // deletes it on stop, and any left over from a crash or a power loss
-        // (same app-name prefix) is deleted here first, whatever the setting.
-        const auto keys = platform::net::http_get(base + "/Auth/Keys", {auth}, kTimeoutMs);
-        platform::json::Value list;
-        if (keys.ok && keys.status == 200 && platform::json::parse(keys.body, list)) {
-            for (const auto& k : list["Items"].items()) {
-                const std::string name = k["AppName"].str();
-                if ((name.rfind(kPcKeyApp, 0) == 0 || name.rfind(kOldPcKeyApp, 0) == 0) && !k["AccessToken"].str().empty()) {
-                    platform::net::http_request("DELETE", base + "/Auth/Keys/" + platform::net::url_encode(k["AccessToken"].str()), "", {auth},
-                                                kTimeoutMs);
+        // (same app-name prefix) is swept once per process so overlapping plays
+        // never delete each other's active key.
+        static std::atomic<bool> swept_leftover_keys{false};
+        const bool do_sweep = !swept_leftover_keys.exchange(true);
+        const bool need_admin_key = offer_key && pc_user.empty();
+        if (do_sweep) {
+            const auto keys = platform::net::http_get(base + "/Auth/Keys", {auth}, kTimeoutMs);
+            platform::json::Value list;
+            if (keys.ok && keys.status == 200 && platform::json::parse(keys.body, list)) {
+                for (const auto& k : list["Items"].items()) {
+                    const std::string name = k["AppName"].str();
+                    if ((name.rfind(kPcKeyApp, 0) == 0 || name.rfind(kOldPcKeyApp, 0) == 0) &&
+                        !k["AccessToken"].str().empty()) {
+                        platform::net::http_request(
+                            "DELETE", base + "/Auth/Keys/" + platform::net::url_encode(k["AccessToken"].str()), "",
+                            {auth}, kTimeoutMs);
+                    }
                 }
             }
+        }
+        if (need_admin_key) {
             const std::string app = std::string(kPcKeyApp) + session;
-            const auto made = offer_key && pc_user.empty() ? platform::net::http_request("POST", base + "/Auth/Keys?app=" + platform::net::url_encode(app),
-                                                                      "", {auth}, kTimeoutMs)
-                                        : platform::net::HttpResponse{};
-            const auto again =
-                made.ok && made.status / 100 == 2 ? platform::net::http_get(base + "/Auth/Keys", {auth}, kTimeoutMs)
-                                                  : platform::net::HttpResponse{};
+            const auto made = platform::net::http_request(
+                "POST", base + "/Auth/Keys?app=" + platform::net::url_encode(app), "", {auth}, kTimeoutMs);
+            const auto again = made.ok && made.status / 100 == 2
+                                   ? platform::net::http_get(base + "/Auth/Keys", {auth}, kTimeoutMs)
+                                   : platform::net::HttpResponse{};
             platform::json::Value now;
             if (again.ok && again.status == 200 && platform::json::parse(again.body, now)) {
                 for (const auto& k : now["Items"].items()) {
@@ -746,6 +829,17 @@ void JellyfinChip::start_pc_playback(long long start_ticks) {
                                     : "pc_user login failed: relay only";
             }
         }
+        if (!alive->load() && !result.key.empty()) {
+            if (result.key_login) {
+                platform::net::http_request("POST", base + "/Sessions/Logout", "",
+                                            {pc_auth_header(device, result.key)}, kTimeoutMs);
+            } else {
+                platform::net::http_request("DELETE", base + "/Auth/Keys/" + platform::net::url_encode(result.key), "",
+                                            {auth}, kTimeoutMs);
+            }
+            result.key.clear();
+            return result;
+        }
         if (direct) {
             result.text = base + "/Videos/" + enc_item + "/stream.mp4?Static=true&" + ids;
             result.name = "video.mp4";
@@ -766,6 +860,7 @@ void JellyfinChip::pc_tick() {
         if (!pc_playing_ || p.item != playing_.id) continue;
         if (p.state == "seek" && !pc_direct_) {
             // A transcode can't seek: start a new one at the wanted time.
+            revoke_pc_key();
             report("/Sessions/Playing/Stopped", position_ticks_, false);
             start_playback(static_cast<long long>(std::max(0.0, p.pos) * kTicksPerSecond));
             return;
@@ -822,13 +917,7 @@ void JellyfinChip::finish_pc_playback() {
     pc_playing_ = false;
     revoke_pc_key();
     report("/Sessions/Playing/Stopped", position_ticks_, false);
-    playing_.position_ticks = position_ticks_;
-    for (auto& e : episodes_) {
-        if (e.id == playing_.id) e.position_ticks = position_ticks_;
-    }
-    for (auto& e : library_) {
-        if (e.id == playing_.id) e.position_ticks = position_ticks_;
-    }
+    sync_position_to_lists();
     view_ = return_view_;
     touch();
 }

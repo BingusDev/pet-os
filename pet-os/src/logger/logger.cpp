@@ -15,6 +15,7 @@
 #  include <io.h>
 #  include <process.h>
 #else
+#  include <fcntl.h>
 #  include <unistd.h>
 #endif
 
@@ -74,6 +75,18 @@ bool term_supports_color() {
         strstr(term, "screen")||
         strstr(term, "tmux")  ||
         strstr(term, "rxvt");
+}
+
+bool detect_auto_color() {
+    if (getenv("NO_COLOR")) return false;
+    // must be a tty
+    if (isatty(STDOUT_FILENO) == 0) return false;
+    return term_supports_color();
+}
+
+bool cached_auto_color() {
+    static const bool supported = detect_auto_color();
+    return supported;
 }
 
 const char* base_name(const char* path) {
@@ -138,6 +151,7 @@ std::string make_prefix(LogLevel level,
 }
 
 void Logger::init(){
+    (void)cached_auto_color();
 }
 
 void Logger::set_level(LogLevel level) {
@@ -179,43 +193,82 @@ bool Logger::should_use_color() {
         case ColorMode::ENABLE:  return true;
         case ColorMode::AUTO:
         default:
-            break;
+            return cached_auto_color();
     }
-
-    if ( getenv("NO_COLOR") ) return false;
-    // must be a tty
-    if ( isatty(STDOUT_FILENO) == 0 ) return false;
-    return term_supports_color();
 }
 
 namespace {
-std::mutex g_file_mutex;
-std::string g_file_path;
-long g_file_max = 0;
+struct LogFileState {
+    std::mutex mutex;
+    std::string path;
+    long max_bytes{0};
+    FILE* fp{nullptr};
+    long bytes{0};
+
+    ~LogFileState() { close_locked(); }
+
+    void close_locked() {
+        if (fp) {
+            std::fclose(fp);
+            fp = nullptr;
+        }
+        bytes = 0;
+    }
+
+    bool open_locked() {
+        if (path.empty()) return false;
+        fp = std::fopen(path.c_str(), "a");
+        if (!fp) {
+            bytes = 0;
+            return false;
+        }
+#ifndef _WIN32
+        ::fcntl(fileno(fp), F_SETFD, FD_CLOEXEC);
+#endif
+        if (std::fseek(fp, 0, SEEK_END) == 0) {
+            const long pos = std::ftell(fp);
+            bytes = pos >= 0 ? pos : 0;
+        } else {
+            bytes = 0;
+        }
+        return true;
+    }
+};
+
+LogFileState g_file;
 } // namespace
 
 void Logger::set_file(const std::string& path, long max_bytes) {
-    std::lock_guard<std::mutex> lock(g_file_mutex);
-    g_file_path = path;
-    g_file_max = max_bytes;
+    std::lock_guard<std::mutex> lock(g_file.mutex);
+    g_file.close_locked();
+    g_file.path = path;
+    g_file.max_bytes = max_bytes;
+    if (!g_file.path.empty()) {
+        g_file.open_locked();
+    }
 }
 
 static void append_to_file(const std::string& prefix, const std::string& msg) {
-    std::lock_guard<std::mutex> lock(g_file_mutex);
-    if (g_file_path.empty()) return;
-    FILE* f = std::fopen(g_file_path.c_str(), "a");
-    if (!f) return;
-    if (g_file_max > 0 && std::ftell(f) > g_file_max) {
-        std::fclose(f);
-        std::rename(g_file_path.c_str(), (g_file_path + ".1").c_str());
-        f = std::fopen(g_file_path.c_str(), "a");
-        if (!f) return;
+    std::lock_guard<std::mutex> lock(g_file.mutex);
+    if (g_file.path.empty()) return;
+    if (!g_file.fp && !g_file.open_locked()) return;
+    if (g_file.max_bytes > 0 && g_file.bytes > g_file.max_bytes) {
+        g_file.close_locked();
+        std::rename(g_file.path.c_str(), (g_file.path + ".1").c_str());
+        if (!g_file.open_locked()) return;
     }
     const std::time_t now = std::time(nullptr);
+    std::tm tm_now{};
+#ifdef _WIN32
+    localtime_s(&tm_now, &now);
+#else
+    localtime_r(&now, &tm_now);
+#endif
     char when[32];
-    std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", std::localtime(&now));
-    std::fprintf(f, "%s %s %s\n", when, prefix.c_str(), msg.c_str());
-    std::fclose(f);
+    std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", &tm_now);
+    const int written = std::fprintf(g_file.fp, "%s %s %s\n", when, prefix.c_str(), msg.c_str());
+    if (written > 0) g_file.bytes += written;
+    std::fflush(g_file.fp);
 }
 
 void Logger::log(LogLevel level,

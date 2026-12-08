@@ -58,17 +58,24 @@ int32_t read_int_file(const std::filesystem::path& path, int32_t fallback = -1) 
         return;
     }
 
-    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
-        if (ec) {
-            return;
-        }
+    std::filesystem::directory_iterator it(root, ec);
+    for (const std::filesystem::directory_iterator end; !ec && it != end; it.increment(ec)) {
+        const auto& entry = *it;
         std::string type;
         if (!read_text_file(entry.path() / "type", type) || type != "Battery") {
             continue;
         }
+        std::string scope;
+        if (read_text_file(entry.path() / "scope", scope) && scope == "Device") {
+            continue;
+        }
 
-        status.battery_percent = read_int_file(entry.path() / "capacity");
-        status.battery_present = status.battery_percent >= 0;
+        const int32_t capacity = read_int_file(entry.path() / "capacity");
+        if (capacity < 0) {
+            continue;
+        }
+        status.battery_percent = capacity;
+        status.battery_present = true;
         std::string battery_state;
         status.battery_charging = read_text_file(entry.path() / "status", battery_state) &&
                                   battery_state == "Charging";
@@ -105,21 +112,31 @@ void read_wifi_strength(DeviceStatus& status, const std::string& interface_name)
     }
 
     std::string connected_wifi_interface;
-    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
-        if (ec || entry.path().filename() == "lo") {
+    std::filesystem::directory_iterator it(root, ec);
+    for (const std::filesystem::directory_iterator end; !ec && it != end; it.increment(ec)) {
+        const auto& entry = *it;
+        const std::string name = entry.path().filename().string();
+        if (name == "lo") {
             continue;
         }
 
-        const bool wireless = std::filesystem::exists(entry.path() / "wireless", ec);
+        std::error_code local_ec;
+        const bool wireless = std::filesystem::exists(entry.path() / "wireless", local_ec);
         const bool connected = read_int_file(entry.path() / "carrier", 0) == 1;
         if (wireless) {
             status.wifi_present = true;
             status.wifi_connected |= connected;
             if (connected && connected_wifi_interface.empty()) {
-                connected_wifi_interface = entry.path().filename().string();
+                connected_wifi_interface = name;
             }
         }
         else if (read_int_file(entry.path() / "type") == 1) {
+            std::error_code dev_ec;
+            const bool has_device = std::filesystem::exists(entry.path() / "device", dev_ec);
+            if (!has_device || name == "usb0" || name == "usb1" || name == "br-jack" ||
+                name.rfind("docker", 0) == 0 || name.rfind("veth", 0) == 0) {
+                continue;
+            }
             status.ethernet_present = true;
             status.ethernet_connected |= connected;
         }

@@ -265,6 +265,7 @@ private:
     std::string listen_error_;
 
     bool connected_{false};
+    bool active_{false};
     std::string host_;
     std::string os_;
     std::string user_;
@@ -344,6 +345,7 @@ private:
     std::string pc_wants_chip_;     // the chip that request was for
     bool attention_{false};
     bool trusted_{false};
+    std::string trusted_token_;
     bool trust_armed_{false};
     size_t session_lines_{0};       // log lines added since this session's hello
     std::string session_began_;     // "YYYY-MM-DD HH:MM"
@@ -358,7 +360,8 @@ private:
     bool input_pending_{false};
     std::chrono::steady_clock::time_point input_at_{};
     std::chrono::steady_clock::time_point input_log_next_{};
-    std::vector<uint16_t> last_px_;  // RGB565 of the last frame sent
+    std::vector<uint16_t> frame_px_;  // scratch RGB565 buffer reused across frames
+    std::vector<uint16_t> last_px_;   // RGB565 of the last frame sent
     std::string last_screen_;
     std::string pc_chip_;
 

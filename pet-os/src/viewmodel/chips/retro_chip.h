@@ -10,6 +10,8 @@
 
 #include <sys/types.h>
 
+#include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -114,6 +116,7 @@ public:
         int total{-1};   // Games: RomM's total for the tab (-1 = unknown)
         int offset{0};   // Games: where this page starts
         int rom_id{0};
+        Game game{};     // Saves (then_push): snapshot of the played game
         std::string text;
         size_t generation{0};
         bool then_push{false};  // Saves: the check made after a play whose launch didn't know RomM's saves
@@ -154,11 +157,13 @@ private:
     std::string cache_path(const std::string& tab) const;
     std::string current_tab() const;
     void download(const Game& game, bool then_play);
+    void cancel_download();
     void play(const Game& game);
     // Jacked in: opens RomM's web player for the game in the PC's browser
     // (through the PET's relay, which adds the RomM token) instead of RetroArch.
     void play_on_pc(const Game& game);
     void stop_game();
+    void upload_save_if_changed();
     void start(const Game& game);  // pull a newer save if any, then play
     void fetch_saves(const Game& game);
     void pull_save(const Game& game, const Save& save);
@@ -187,8 +192,11 @@ private:
     bool loaded_{false};
     bool play_after_download_{false};
     int downloading_id_{0};
+    Game downloading_game_{};
+    Game detail_game_{};
     size_t generation_{0};
     size_t list_generation_{0};  // game-list pages; separate so a download doesn't orphan them
+    std::shared_ptr<std::atomic<bool>> download_cancel_;
     std::string cache_dir_;
     int total_{0};
     int next_offset_{0};
@@ -199,6 +207,7 @@ private:
     pid_t player_{-1};
     uint32_t play_ms_{0};
     int playing_id_{0};
+    Game playing_game_{};
 
     // Save sync for the game on the details screen.
     int saves_rom_{0};

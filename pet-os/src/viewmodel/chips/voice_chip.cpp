@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <thread>
 #include <unistd.h>
 
 namespace viewmodel::chips {
@@ -24,25 +25,25 @@ constexpr uint32_t kLevelMs = 80;
 constexpr uint32_t kMinListenMs = 400;
 constexpr size_t kWavHeader = 44;
 constexpr size_t kBytesPerMs = 32;  // 16 kHz, mono, s16
+constexpr size_t kLevelBytes = kLevelMs * kBytesPerMs;
 
 std::string read_file(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
-// RMS of `bytes` s16le samples starting at `offset`, scaled to 0..1 for the wave bars.
-float rms_level(const std::string& path, size_t offset, size_t bytes) {
-    std::ifstream in(path, std::ios::binary);
+// RMS of s16le samples starting at `offset` from an already-open stream, scaled to 0..1 for the wave bars.
+float rms_level(std::ifstream& in, size_t offset) {
     if (!in) return 0.0f;
     in.seekg(static_cast<std::streamoff>(offset));
-    std::string chunk(bytes, '\0');
-    in.read(chunk.data(), static_cast<std::streamsize>(bytes));
+    char chunk[kLevelBytes];
+    in.read(chunk, static_cast<std::streamsize>(sizeof(chunk)));
     const size_t got = static_cast<size_t>(in.gcount()) / 2;
     if (got == 0) return 0.0f;
     double sum = 0;
     for (size_t i = 0; i < got; ++i) {
         int16_t sample = 0;
-        std::memcpy(&sample, chunk.data() + i * 2, 2);
+        std::memcpy(&sample, chunk + i * 2, 2);
         sum += static_cast<double>(sample) * sample;
     }
     const double rms = std::sqrt(sum / static_cast<double>(got)) / 32768.0;
@@ -57,23 +58,45 @@ VoiceChip::VoiceChip(model::PetConfig config) : config_(std::move(config)) {
     if (const char* wav = std::getenv("PETOS_VOICE_WAV")) desktop_wav_ = wav;
     else desktop_wav_ = platform::proc::expand_home(config_.voice_desktop_wav);
 #endif
-    record_path_ = "/tmp/pet-os-ptt-" + std::to_string(getpid()) + ".wav";
+    const char* runtime_dir = std::getenv("XDG_RUNTIME_DIR");
+    const std::string base = (runtime_dir && *runtime_dir) ? std::string(runtime_dir) : "/tmp";
+    std::string tmpl = base + "/pet-os-ptt-XXXXXX";
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    if (char* created = ::mkdtemp(buf.data())) {
+        temp_dir_ = created;
+        record_path_ = temp_dir_ + "/ptt.wav";
+    } else {
+        record_path_ = "/tmp/pet-os-ptt-" + std::to_string(getpid()) + ".wav";
+    }
 }
 
 VoiceChip::~VoiceChip() {
     if (recorder_ > 0) platform::proc::stop(recorder_, SIGKILL, 200);
     if (tts_ > 0) platform::proc::stop(tts_, SIGKILL, 200);
-    std::remove(record_path_.c_str());
+    if (!record_path_.empty()) std::remove(record_path_.c_str());
+    if (!temp_dir_.empty()) ::rmdir(temp_dir_.c_str());
 }
 
-void VoiceChip::leave() {
-    // The mic is never left on behind the user's back.
+void VoiceChip::enter() {
+    active_ = true;
+}
+
+void VoiceChip::cancel_listening() {
     if (state_ == State::Listening) {
         if (recorder_ > 0) platform::proc::stop(recorder_, SIGINT, 500);
         recorder_ = -1;
+        if (!record_path_.empty()) std::remove(record_path_.c_str());
         state_ = State::Idle;
         touch();
     }
+}
+
+void VoiceChip::leave() {
+    active_ = false;
+    go_home_ = false;
+    // The mic is never left on behind the user's back.
+    cancel_listening();
 }
 
 bool VoiceChip::take_go_home() {
@@ -92,7 +115,7 @@ bool VoiceChip::handle_key(Key key) {
         return true;
     case Key::Escape:
         if (state_ == State::Listening) {
-            leave();  // cancel without sending
+            cancel_listening();  // cancel without sending
             return true;
         }
         return false;
@@ -146,6 +169,12 @@ void VoiceChip::start_listening() {
     listen_ms_ = 0;
     level_ms_ = 0;
     if (desktop_wav_.empty()) {
+        ++record_seq_;
+        if (!temp_dir_.empty()) {
+            record_path_ = temp_dir_ + "/ptt-" + std::to_string(record_seq_) + ".wav";
+        } else {
+            record_path_ = "/tmp/pet-os-ptt-" + std::to_string(getpid()) + "-" + std::to_string(record_seq_) + ".wav";
+        }
         std::remove(record_path_.c_str());
         auto argv = platform::proc::split_command(config_.voice_record_cmd);
         argv.push_back(record_path_);
@@ -163,27 +192,40 @@ void VoiceChip::stop_listening() {
     if (state_ != State::Listening) {
         return;
     }
-    std::string path = desktop_wav_;
-    if (recorder_ > 0) {
-        // arecord finalises the WAV header on SIGINT.
-        int exit_status = platform::proc::stop(recorder_, SIGINT, 1500);
-        (void)exit_status;
-        recorder_ = -1;
-        path = record_path_;
-    }
-    if (listen_ms_ < kMinListenMs && desktop_wav_.empty()) {
+    const pid_t rec = recorder_;
+    recorder_ = -1;
+    const bool use_mic = desktop_wav_.empty();
+    const std::string path = use_mic ? record_path_ : desktop_wav_;
+    if (listen_ms_ < kMinListenMs && use_mic) {
+        if (rec > 0) {
+            std::thread([rec, path]() {
+                platform::proc::stop(rec, SIGINT, 1500);
+                if (!path.empty()) std::remove(path.c_str());
+            }).detach();
+        } else if (!path.empty()) {
+            std::remove(path.c_str());
+        }
         fail("Too short. Hold SPACE while you talk.");
-        return;
-    }
-    std::string wav = read_file(path);
-    if (wav.size() <= kWavHeader) {
-        fail(desktop_wav_.empty() ? "No audio from the mic." : "Can't read " + desktop_wav_);
         return;
     }
     state_ = State::Sending;
     sending_ms_ = 0;
     transcript_.clear();
-    replies_.run([config = config_, wav = std::move(wav)]() { return bridge_voice(config, wav); });
+    replies_.run([config = config_, rec, path, use_mic]() -> BridgeReply {
+        if (rec > 0) {
+            // arecord finalises the WAV header on SIGINT.
+            const int exit_status = platform::proc::stop(rec, SIGINT, 1500);
+            (void)exit_status;
+        }
+        std::string wav = read_file(path);
+        if (use_mic && !path.empty()) {
+            std::remove(path.c_str());
+        }
+        if (wav.size() <= kWavHeader) {
+            return {false, "", "", use_mic ? "No audio from the mic." : "Can't read " + path};
+        }
+        return bridge_voice(config, wav);
+    });
     touch();
 }
 
@@ -195,18 +237,17 @@ void VoiceChip::fail(const std::string& message) {
 
 void VoiceChip::sample_level() {
     size_t offset = 0;
-    std::string path;
+    std::ifstream in;
     if (!desktop_wav_.empty()) {
-        path = desktop_wav_;
+        in.open(desktop_wav_, std::ios::binary);
         offset = kWavHeader + static_cast<size_t>(listen_ms_) * kBytesPerMs;
     } else {
-        path = record_path_;
-        std::ifstream in(path, std::ios::binary | std::ios::ate);
-        const auto size = static_cast<size_t>(std::max<std::streamoff>(0, in.tellg()));
-        offset = size > kWavHeader + kLevelMs * kBytesPerMs ? size - kLevelMs * kBytesPerMs : kWavHeader;
+        in.open(record_path_, std::ios::binary | std::ios::ate);
+        const auto size = in ? static_cast<size_t>(std::max<std::streamoff>(0, in.tellg())) : 0;
+        offset = size > kWavHeader + kLevelBytes ? size - kLevelBytes : kWavHeader;
     }
     levels_.erase(levels_.begin());
-    levels_.push_back(rms_level(path, offset, kLevelMs * kBytesPerMs));
+    levels_.push_back(rms_level(in, offset));
 }
 
 void VoiceChip::tick(uint32_t elapsed_ms) {
@@ -245,7 +286,7 @@ void VoiceChip::tick(uint32_t elapsed_ms) {
         reply_lines_ = AliceViewModel::wrap(AliceViewModel::screen_text(reply.reply), kBubbleCols);
         reply_page_ = 0;
         state_ = State::Answer;
-        speak(reply_);
+        if (active_) speak(reply_);
         touch();
     }
 }

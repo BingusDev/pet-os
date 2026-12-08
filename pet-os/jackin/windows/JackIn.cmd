@@ -7,12 +7,13 @@ rem kept in %TEMP%\JackIn-launch.txt. The launcher is the PowerShell text
 rem after the marker at the end of this file (cmdlets only, so it also works
 rem where PowerShell is locked to Constrained Language).
 setlocal
+set "JACKIN_CMD=%~f0"
 set "JACKIN_PS1=%~dp0JackIn.ps1"
 echo Starting PET-os Jack In... (this window closes when the app is up)
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$t = Get-Content -Raw -LiteralPath '%~f0'; Invoke-Expression ($t.Substring($t.LastIndexOf('#JACKIN-LAUNCHER#') + 17))"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$t = Get-Content -Raw -LiteralPath $env:JACKIN_CMD; Invoke-Expression ($t.Substring($t.LastIndexOf('#JACKIN-LAUNCHER#') + 17))"
 if errorlevel 1 (
     echo.
-    type "%TEMP%\JackIn-launch.txt"
+    if exist "%TEMP%\JackIn-launch.txt" type "%TEMP%\JackIn-launch.txt"
     echo.
     pause
 )
@@ -29,7 +30,7 @@ $lines = @("Jack In launcher, $(Get-Date)", "app: $app", "user: $env:USERDOMAIN\
 function Start-App([bool]$elevated) {
     Remove-Item -LiteralPath $ready, $errFile -Force -ErrorAction SilentlyContinue
     $q = [string][char]34
-    $argv = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-WindowStyle', 'Hidden', '-File', ($q + $app + $q))
+    $argv = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-WindowStyle', 'Hidden', '-File', ($q + $app + $q), '-ReadyFile', ($q + $ready + $q))
     if ($elevated) { $argv += '-Elevated' }
     try {
         if ($elevated) { $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argv -Verb RunAs -PassThru -ErrorAction Stop }

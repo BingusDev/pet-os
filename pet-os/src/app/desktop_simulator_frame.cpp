@@ -18,6 +18,8 @@
 #include <png.h>
 
 #include <algorithm>
+#include <cstring>
+#include <string.h>
 #include <vector>
 
 namespace app {
@@ -401,7 +403,9 @@ void DesktopSimulatorFrame::handle_event(const SDL_Event& event, bool& running) 
         case SDL_TEXTINPUT: {
             const char* cursor = event.text.text;
             while (*cursor != '\0') {
-                const auto length = utf8_character_size(cursor);
+                const auto expected = utf8_character_size(cursor);
+                const auto length = static_cast<uint32_t>(strnlen(cursor, expected));
+                if (length == 0) break;
                 if (*cursor == ' ') {  // delivered as a physical key (push-to-talk)
                     cursor += length;
                     continue;

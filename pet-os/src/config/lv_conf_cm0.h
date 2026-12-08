@@ -13,7 +13,7 @@
 
 #define LV_USE_STDLIB_MALLOC               LV_STDLIB_BUILTIN
 
-#define LV_MEM_SIZE                        (32U * 1024U * 1024U)
+#define LV_MEM_SIZE                        (8U * 1024U * 1024U)
 
 #define LV_USE_FLOAT                       1
 
@@ -47,7 +47,7 @@
 
 #define LV_USE_ASSERT_NULL                 1
 #define LV_USE_ASSERT_MALLOC               1
-#define LV_USE_ASSERT_OBJ                  1
+#define LV_USE_ASSERT_OBJ                  0
 
 /*====================
    DRM/KMS
@@ -62,7 +62,7 @@
 #define LV_LINUX_FBDEV_BUFFER_COUNT        0
 #define LV_LINUX_FBDEV_BUFFER_SIZE         60
 #define LV_LINUX_FBDEV_MMAP                1
-#define LV_DEF_REFR_PERIOD                 16
+#define LV_DEF_REFR_PERIOD                 33
 
 /* Rendering
  * Pure software rendering
@@ -70,6 +70,12 @@
 #define LV_LINUX_DRM_USE_EGL               0
 
 #define LV_USE_DRAW_OPENGLES               0
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define LV_USE_DRAW_SW_ASM                 LV_DRAW_SW_ASM_NEON
+#else
+#define LV_USE_DRAW_SW_ASM                 LV_DRAW_SW_ASM_NONE
+#endif
 
 /*====================
    INPUT
@@ -113,11 +119,12 @@
 
 #define LV_USE_LIBPNG                      1
 #define LV_USE_LODEPNG                     0
-#define LV_USE_BMP                         1
+#define LV_USE_BMP                         0
 #define LV_USE_LIBJPEG_TURBO               0
-#define LV_USE_TJPGD                       1
+#define LV_USE_TJPGD                       0
 
-#define LV_IMAGE_CACHE_DEF_SIZE            16
+#define LV_CACHE_DEF_SIZE                  0
+#define LV_IMAGE_HEADER_CACHE_DEF_CNT      16
 
 /*====================
    THEMES
@@ -157,6 +164,7 @@
 
 #define LV_USE_SHADOW                      1
 #define LV_USE_GRADIENTS                   1
+#define LV_OBJ_STYLE_CACHE                 1
 
 /*====================
    DRAW BUFFER

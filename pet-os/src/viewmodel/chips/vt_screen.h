@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstddef>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -30,7 +31,7 @@ public:
     // Row text with trailing spaces trimmed.
     std::string row_text(size_t row) const;
     // Lines that scrolled off the top (newest last), for scrollback.
-    const std::vector<std::string>& history() const { return history_; }
+    const std::deque<std::string>& history() const { return history_; }
 
 private:
     using Row = std::vector<std::string>;  // one UTF-8 code point per cell
@@ -46,7 +47,7 @@ private:
     size_t cols_;
     size_t rows_;
     std::vector<Row> grid_;
-    std::vector<std::string> history_;
+    std::deque<std::string> history_;
     size_t cx_{0};
     size_t cy_{0};
     size_t saved_cx_{0};
@@ -56,7 +57,7 @@ private:
     bool wrap_pending_{false};
     bool cursor_visible_{true};
 
-    enum class Mode { Text, Escape, Csi, Osc, Charset } mode_{Mode::Text};
+    enum class Mode { Text, Escape, Csi, Osc, Charset, StringSkip } mode_{Mode::Text};
     std::string seq_;
     std::string utf8_;
     size_t utf8_need_{0};

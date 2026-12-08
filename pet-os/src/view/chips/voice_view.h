@@ -9,6 +9,7 @@
 
 #include <array>
 #include <filesystem>
+#include <string>
 
 namespace view {
 
@@ -16,6 +17,7 @@ namespace view {
 class VoiceView : public ChipView {
 public:
     VoiceView(lv_obj_t* root, const AliceFonts& fonts, const std::filesystem::path& art_dir);
+    ~VoiceView() override;
     lv_obj_t* screen() const override { return frame_.screen; }
     void render(const viewmodel::ChipModule& chip) override;
 
@@ -34,6 +36,24 @@ private:
     lv_obj_t* bubble_{nullptr};
     lv_obj_t* bubble_text_{nullptr};
     lv_obj_t* page_tag_{nullptr};
+
+    // Diff cache so 12.5 Hz ticks only touch LVGL properties that changed.
+    bool rendered_{false};
+    bool bars_rendered_{false};
+    bool cached_answer_{false};
+    bool cached_live_{false};
+    bool cached_you_visible_{false};
+    bool cached_bubble_error_{false};
+    bool bubble_rendered_{false};
+    std::string cached_tag_;
+    std::string cached_status_;
+    std::string cached_hint_;
+    std::string cached_footer_;
+    std::string cached_you_;
+    std::string cached_bubble_;
+    size_t cached_page_{0};
+    size_t cached_pages_{0};
+    std::array<int, viewmodel::chips::VoiceChip::kWaveBars> bar_h_{};
 };
 
 } // namespace view

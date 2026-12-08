@@ -108,12 +108,12 @@ BL="$(ls -d /sys/class/backlight/* 2>/dev/null | head -n 1)"
 if [[ -n "$BL" ]]; then
     max="$(readf "$BL/max_brightness")"; cur="$(readf "$BL/brightness")"
     result PASS "Backlight node" "$BL · brightness $cur of $max ([power] backlight=auto finds it)"
-    if (( IS_ROOT )) && [[ -n "$max" ]]; then
+    if (( IS_ROOT )) && [[ -n "$max" && "$max" =~ ^[0-9]+$ ]]; then
         dim=$(( max * 15 / 100 )); (( dim < 1 )) && dim=1
         writef "$BL/brightness" "$dim"
         echo "  Screen dimmed to 15% ($dim/$max) for 4 seconds..."
         sleep 4
-        echo "$cur" > "$BL/brightness"
+        [[ -n "$cur" ]] && echo "$cur" > "$BL/brightness"
         judge "Dim to 15% is readable" "Was the screen still readable at 15%?" "dim_percent=15 → $dim/$max"
     fi
 else
@@ -125,8 +125,9 @@ section "Keyboard"
 evidence "Input devices" grep -E '^(N:|H:)' /proc/bus/input/devices
 KBD=""
 for ev in /dev/input/event*; do
+    [[ -e "$ev" ]] || continue
     name="$(readf "/sys/class/input/$(basename "$ev")/device/name")"
-    if grep -A5 "Name=\"$name\"" /proc/bus/input/devices 2>/dev/null | grep -q 'EV=1[0-9a-f]*3'; then KBD="$ev"; break; fi
+    if [[ -n "$name" ]] && grep -F -A5 "Name=\"$name\"" /proc/bus/input/devices 2>/dev/null | grep -q 'EV=1[0-9a-f]*3'; then KBD="$ev"; break; fi
 done
 [[ -z "$KBD" ]] && KBD="$(ls /dev/input/event* 2>/dev/null | head -n 1)"
 if [[ -n "$KBD" ]]; then
@@ -197,6 +198,7 @@ if [[ -n "$WLAN" ]]; then
     ps_state="$(iw dev "$WLAN" get power_save 2>/dev/null | awk '{print $NF}')"
     result PASS "Wi-Fi" "$WLAN · power save ${ps_state:-unknown}"
     if (( IS_ROOT )) && have iw; then
+        RESTORE+=("iw dev $(printf '%q' "$WLAN") set power_save $(printf '%q' "${ps_state:-off}")")
         iw dev "$WLAN" set power_save on 2>/dev/null && iw dev "$WLAN" set power_save "${ps_state:-off}" 2>/dev/null \
             && result PASS "Wi-Fi power save switch" "iw set power_save works (power profiles use it)" \
             || result FAIL "Wi-Fi power save switch" "iw can't change it on this driver"
@@ -237,17 +239,24 @@ if [[ -n "$BAT" ]]; then
         [[ "$(readf "$BAT/status")" == Charging ]] && echo "  Unplug USB power for accurate numbers."
         base="$(sample_ma 8)"; base="${base:-0}"; result CHECK "Draw: idle, screen on" "${base} mA"
         if (( IS_ROOT )) && [[ -n "$BL" ]]; then
-            writef "$BL/brightness" "$(( $(readf "$BL/max_brightness") * 15 / 100 ))"
-            d="$(sample_ma 8)"; d="${d:-0}"; result CHECK "Draw: backlight 15%" "${d} mA ($(( base - d )) mA saved)"
-            writef "$BL/brightness" 0
-            o="$(sample_ma 8)"; o="${o:-0}"; result CHECK "Draw: backlight off" "${o} mA ($(( base - o )) mA saved)"
-            eval "${RESTORE[-1]}"; eval "${RESTORE[-2]}"
+            bl_max="$(readf "$BL/max_brightness")"
+            bl_orig="$(readf "$BL/brightness")"
+            if [[ -n "$bl_max" && "$bl_max" =~ ^[0-9]+$ ]]; then
+                writef "$BL/brightness" "$(( bl_max * 15 / 100 ))"
+                d="$(sample_ma 8)"; d="${d:-0}"; result CHECK "Draw: backlight 15%" "${d} mA ($(( base - d )) mA saved)"
+                writef "$BL/brightness" 0
+                o="$(sample_ma 8)"; o="${o:-0}"; result CHECK "Draw: backlight off" "${o} mA ($(( base - o )) mA saved)"
+                [[ -n "$bl_orig" ]] && echo "$bl_orig" > "$BL/brightness" 2>/dev/null || true
+            fi
         fi
         if (( IS_ROOT )) && [[ -e /sys/devices/system/cpu/cpu1/online ]]; then
             for c in 1 2 3; do [[ -e /sys/devices/system/cpu/cpu$c/online ]] && writef /sys/devices/system/cpu/cpu$c/online 0; done
             pol=/sys/devices/system/cpu/cpufreq/policy0
             [[ -e $pol/scaling_max_freq ]] && writef $pol/scaling_max_freq "$(readf $pol/cpuinfo_min_freq)"
-            [[ -n "$WLAN" ]] && have iw && iw dev "$WLAN" set power_save on 2>/dev/null
+            if [[ -n "$WLAN" ]] && have iw; then
+                RESTORE+=("iw dev $(printf '%q' "$WLAN") set power_save $(printf '%q' "${ps_state:-off}")")
+                iw dev "$WLAN" set power_save on 2>/dev/null
+            fi
             n="$(sample_ma 8)"; n="${n:-0}"; result CHECK "Draw: nap profile (1 core, min clock, Wi-Fi power save, screen on)" "${n} mA ($(( base - n )) mA saved)"
             [[ -n "$WLAN" ]] && have iw && iw dev "$WLAN" set power_save "${ps_state:-off}" 2>/dev/null
         fi

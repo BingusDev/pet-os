@@ -281,13 +281,22 @@ bool has_nav_keys(int fd) {
 void evdev_read_cb(lv_indev_t* indev, lv_indev_data_t* data) {
     auto* keypad = static_cast<EvdevKeypad*>(lv_indev_get_driver_data(indev));
     data->continue_reading = false;
-    if (!keypad) {
+    if (!keypad || keypad->fd < 0) {
         data->state = LV_INDEV_STATE_RELEASED;
         return;
     }
 
     input_event input{};
-    while (read(keypad->fd, &input, sizeof(input)) == sizeof(input)) {
+    for (;;) {
+        const ssize_t n = read(keypad->fd, &input, sizeof(input));
+        if (n != static_cast<ssize_t>(sizeof(input))) {
+            if (n < 0 && errno == EINTR) continue;
+            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+                close(keypad->fd);
+                keypad->fd = -1;
+            }
+            break;
+        }
         if (input.type != EV_KEY) {
             continue;
         }

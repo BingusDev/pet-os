@@ -3,6 +3,8 @@
 #
 # JACK IN: turn the PET's USB-C port into a composite USB device for a PC:
 #   - a read-only drive "PET-OS" holding the Jack In app (jackin.img)
+#   - a read-write drive "PET-SHARE" (pet-share.img, FAT32) the PC drops files
+#     on for the PET; `share-pull` copies them to ~/PC-Files on the PET
 #   - a USB network link in the single configuration c.1: RNDIS for Windows
 #     (with Microsoft OS descriptors so Windows binds its built-in driver) and
 #     ECM for macOS/Linux (native drivers, no install). Both sit on bridge
@@ -15,6 +17,8 @@
 #   usb-gadget.sh down    unbind and remove everything this script created
 #   usb-gadget.sh status
 #   usb-gadget.sh image   (re)build the drive image from the app folder
+#   usb-gadget.sh share-pull  copy PET-SHARE files to ~/PC-Files (read-only access
+#                         to the image; eject on the PC first for freshest data)
 #
 # Needs root (configfs, ip, dnsmasq). The app runs it through sudo -n; see
 # pet-os-jackin.sudoers. The port must be able to act as a device: on the
@@ -34,6 +38,8 @@ else
     IMAGE=${PETOS_JACKIN_IMAGE:-/var/lib/pet-os/jackin.img}
 fi
 IMAGE_STAMP="${IMAGE}.sha256"
+SHARE_IMAGE=${PETOS_SHARE_IMAGE:-/var/lib/pet-os/pet-share.img}
+SHARE_MB=${PETOS_SHARE_MB:-4096}
 IMAGE_MB=16
 BRIDGE=br-jack
 # USB-C mux LED: 1 = port acts as a device (gadget), 0 = hub/host. Written only if this sysfs LED exists.
@@ -102,6 +108,30 @@ make_image() {
 # One up/down/image at a time: the app starts `up` and `down` from separate
 # threads, and two of them in the same configfs tree leave a half-built gadget.
 LOCKED=0
+# The share drive holds the PC's files: made once, never rebuilt or wiped.
+make_share() {
+    [ -f "$SHARE_IMAGE" ] && return 0
+    command -v mkfs.vfat >/dev/null || die "mkfs.vfat missing (apt install dosfstools)"
+    mkdir -p "$(dirname "$SHARE_IMAGE")"
+    truncate -s "${SHARE_MB}M" "$SHARE_IMAGE.new"
+    mkfs.vfat -F 32 -n PET-SHARE "$SHARE_IMAGE.new" >/dev/null
+    mv "$SHARE_IMAGE.new" "$SHARE_IMAGE"
+    say "share drive $SHARE_IMAGE (${SHARE_MB} MB, sparse)"
+}
+
+share_pull() {
+    [ -f "$SHARE_IMAGE" ] || die "no share drive yet (run up once)"
+    command -v mcopy >/dev/null || die "mcopy missing (apt install mtools)"
+    local user=${SUDO_USER:-$(id -un)} dest
+    dest=$(getent passwd "$user" | cut -d: -f6)/PC-Files
+    mkdir -p "$dest"
+    # mtools only reads the image; nothing on the PET mounts it, so the PC's
+    # filesystem is never touched from this side.
+    MTOOLS_SKIP_CHECK=1 mcopy -s -n -o -m -i "$SHARE_IMAGE" ::/ "$dest/" 2>/dev/null || true
+    chown -R "$user": "$dest"
+    say "copied PET-SHARE to $dest"
+}
+
 lock() {
     [ "$LOCKED" -eq 0 ] || return 0
     exec 9>"$LOCKFILE"
@@ -168,6 +198,7 @@ up() {
     if [ "$need_img" -eq 1 ]; then
         make_image
     fi
+    make_share
     modprobe libcomposite 2>/dev/null || true
     mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
 
@@ -211,6 +242,10 @@ up() {
     echo 1 >functions/mass_storage.0/lun.0/removable
     echo 1 >functions/mass_storage.0/lun.0/ro  # the PC can't change the app
     echo "$IMAGE" >functions/mass_storage.0/lun.0/file
+    mkdir -p functions/mass_storage.0/lun.1
+    echo 1 >functions/mass_storage.0/lun.1/removable
+    echo 0 >functions/mass_storage.0/lun.1/ro  # PET-SHARE: the PC writes here
+    echo "$SHARE_IMAGE" >functions/mass_storage.0/lun.1/file
 
     # One configuration only: Windows loads its composite driver (so the
     # drive shows up next to the network link) only for single-config
@@ -290,6 +325,7 @@ down() {
     rm -f configs/c.1/rndis.usb0 configs/c.1/ecm.usb1 configs/c.1/mass_storage.0 configs/c.2/ecm.usb1 configs/c.2/mass_storage.0
     rmdir configs/c.1/strings/0x409 configs/c.2/strings/0x409 2>/dev/null || true
     rmdir configs/c.1 configs/c.2 2>/dev/null || true
+    rmdir functions/mass_storage.0/lun.1 2>/dev/null || true
     rmdir functions/rndis.usb0 functions/ecm.usb1 functions/mass_storage.0 2>/dev/null || true
     rmdir strings/0x409 2>/dev/null || true
     cd /
@@ -309,6 +345,7 @@ status() {
     fi
     echo "udc: $(udc_name || true)"
     [ -f "$IMAGE" ] && echo "image: $IMAGE" || echo "image: missing"
+    [ -f "$SHARE_IMAGE" ] && echo "share: $SHARE_IMAGE" || echo "share: missing"
 }
 
 case "${1:-}" in
@@ -316,5 +353,6 @@ up) up ;;
 down) down ;;
 status) status ;;
 image) need_root; lock; make_image ;;
-*) echo "usage: $0 up|down|status|image" >&2; exit 2 ;;
+share-pull) need_root; share_pull ;;
+*) echo "usage: $0 up|down|status|image|share-pull" >&2; exit 2 ;;
 esac

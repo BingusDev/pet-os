@@ -117,3 +117,36 @@ jobs:
       - name: TestPolicy.ps1
         shell: cmd
         run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File pet-os\jackin\test\TestPolicy.ps1
+
+  publish-latest:
+    name: Publish latest ARM64 .deb release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [linux, cp0-cross, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download ARM64 .deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pet-os-arm64-deb
+          path: dist
+      - name: Publish rolling latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          DEB=$(ls dist/PET-os_*_arm64.deb | head -n1)
+          test -f "$DEB"
+          cp "$DEB" dist/PET-os-latest-arm64.deb
+          NOTES=$(printf 'Rolling ARM64 .deb build from `main` (`%s`).\n\nQuick install/upgrade on CardputerZero (automatically installs Jack In dependencies and enables `pet-os-helper.socket`):\n```bash\ncurl -fSL -o /tmp/PET-os-latest-arm64.deb https://github.com/%s/releases/download/latest/PET-os-latest-arm64.deb && sudo apt-get update && sudo apt-get install -y /tmp/PET-os-latest-arm64.deb\n```\n' "${GITHUB_SHA:0:7}" "$GITHUB_REPOSITORY")
+          if gh release view latest -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload latest "$DEB" dist/PET-os-latest-arm64.deb --clobber -R "$GITHUB_REPOSITORY"
+            gh release edit latest --target "$GITHUB_SHA" --notes "$NOTES" -R "$GITHUB_REPOSITORY"
+          else
+            gh release create latest "$DEB" dist/PET-os-latest-arm64.deb \
+              --target "$GITHUB_SHA" --prerelease --title "Latest ARM64 Build" --notes "$NOTES" \
+              -R "$GITHUB_REPOSITORY"
+          fi
+

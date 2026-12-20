@@ -5,6 +5,7 @@
 #include "platform/clock_sync.h"
 
 #include "logger/logger.h"
+#include "platform/priv_helper.h"
 #include "platform/process.h"
 
 #include <atomic>
@@ -68,7 +69,7 @@ bool offer(const std::string& command, long long offered, bool trusted, const ch
     argv.push_back(std::to_string(offered));
     std::thread([argv]() {
         std::string out;
-        const int rc = proc::run_capture(argv, out, 10000);
+        const int rc = helper::run_privileged(argv, out, 10000);
         if (rc != 0) LOG_INFO("clock: set failed ({}): {}", rc, out);
     }).detach();
     return true;

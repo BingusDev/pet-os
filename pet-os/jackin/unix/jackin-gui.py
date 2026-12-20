@@ -24,6 +24,8 @@ import json
 import os
 import platform
 import queue
+import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -32,10 +34,11 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, Optional
 
-APP_NAME = "jackin-py 1.0"
+APP_NAME = "jackin-py 1.1"
 DEFAULT_PET_HOST = os.environ.get("JACKIN_PET", "10.55.0.1")
 DEFAULT_PET_PORT = int(os.environ.get("JACKIN_PORT", "7341"))
 DEFAULT_TUNNEL_PORT = int(os.environ.get("JACKIN_TUNNEL_PORT", "7342"))
@@ -315,6 +318,253 @@ def scan_top() -> list[dict[str, Any]]:
         return []
 
 
+_SECRET_PATH_RE = re.compile(
+    r"(^|[/\\\s'\":.])(\.ssh|id_rsa|id_ed25519|id_ecdsa|known_hosts|authorized_keys|"
+    r"\.aws|\.kube|\.gnupg|\.netrc|\.git-credentials|\.npmrc|\.pypirc|"
+    r"jackin-trust(\.dat)?|/etc/shadow|/etc/gshadow|keychains?|"
+    r"google/chrome/.*/(login data|cookies|web data)|firefox/profiles|"
+    r"application support/google/chrome)($|[/\\\s'\":.])|"
+    r"\.(kdbx|pfx|p12|pem|key|ppk|ovpn)($|[\s'\"])",
+    re.IGNORECASE,
+)
+
+_UNIX_READ_CMDS = frozenset({
+    "ps", "df", "du", "free", "vm_stat", "uptime", "uname", "whoami", "id", "hostname",
+    "date", "ip", "ifconfig", "netstat", "ss", "arp", "route", "grep", "egrep", "fgrep",
+    "head", "tail", "sort", "uniq", "wc", "ls", "cat", "stat", "lsblk", "lscpu", "lsof",
+    "sw_vers", "sysctl", "systemctl", "journalctl", "dmesg", "log", "scutil", "dig",
+    "nslookup", "ping", "traceroute", "who", "w", "last", "env", "printenv", "pwd",
+    "echo", "tr", "cut", "awk", "pmset", "ioreg", "system_profiler", "networksetup",
+})
+
+_UNIX_DANGER_CMDS = frozenset({
+    "rm", "rmdir", "dd", "mkfs", "fdisk", "parted", "shutdown", "reboot", "halt",
+    "poweroff", "kill", "killall", "pkill", "chmod", "chown", "chgrp", "sudo", "su",
+    "doas", "mv", "truncate", "shred", "iptables", "ip6tables", "nft", "ufw", "pfctl",
+    "eval", "exec", "passwd", "userdel", "usermod", "useradd", "visudo", "mount", "umount",
+})
+
+
+def contains_secret_path(cmd: str) -> bool:
+    return bool(_SECRET_PATH_RE.search(cmd or ""))
+
+
+def is_unix_read_only(cmd: str) -> bool:
+    text = (cmd or "").strip()
+    if not text or contains_secret_path(text):
+        return False
+    # Disallow output redirection, backticks, or arbitrary command substitution (allow only `$(uname)`).
+    if re.search(r"(^|[^2])>>?", text) or "`" in text:
+        return False
+    cleaned = text.replace("$(uname)", "uname").replace("2>/dev/null", "")
+    if "$(" in cleaned or ">" in cleaned:
+        return False
+    # Strip simple `if [ ... ]; then ...; else ...; fi` control keywords used by built-in playbooks.
+    segments = re.split(r"\s*(?:&&|\|\||\||;)\s*", cleaned)
+    saw_cmd = False
+    for seg in segments:
+        s = seg.strip().lstrip("(").rstrip(")").strip()
+        if not s:
+            continue
+        for kw in ("if ", "then ", "else ", "elif "):
+            if s.startswith(kw):
+                s = s[len(kw):].strip()
+        if s in ("fi", "then", "else", "done"):
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            continue
+        try:
+            parts = shlex.split(s)
+        except ValueError:
+            return False
+        if not parts:
+            continue
+        head = os.path.basename(parts[0])
+        if head not in _UNIX_READ_CMDS:
+            return False
+        saw_cmd = True
+        args_lo = [a.lower() for a in parts[1:]]
+        if head == "ip" and any(a in ("add", "del", "delete", "set", "flush", "replace", "change") for a in args_lo):
+            return False
+        if head == "ifconfig" and any(a in ("up", "down", "inet", "delete", "ether", "mtu") for a in args_lo):
+            return False
+        if head == "systemctl" and (not args_lo or args_lo[0] not in ("status", "list-units", "list-unit-files", "is-active", "is-enabled", "show")):
+            return False
+        if head == "sysctl" and any(a == "-w" or "=" in a for a in args_lo):
+            return False
+        if head == "arp" and any(a in ("-d", "-s", "-f") for a in args_lo):
+            return False
+        if head == "route" and any(a in ("add", "del", "delete", "change", "flush") for a in args_lo):
+            return False
+        if head == "networksetup" and not any(a.startswith("-get") or a.startswith("-list") for a in args_lo):
+            return False
+        if head == "awk" and any("system(" in a for a in args_lo):
+            return False
+    return saw_cmd
+
+
+def is_unix_destructive(cmd: str) -> bool:
+    text = (cmd or "").strip()
+    if not text:
+        return True
+    if re.search(r"\b(curl|wget)\b.*\|\s*(ba)?sh\b", text, re.IGNORECASE):
+        return True
+    if re.search(r">\s*/(etc|boot|usr|bin|sbin|var|System)/", text):
+        return True
+    segments = re.split(r"\s*(?:&&|\|\||\||;)\s*", text)
+    for seg in segments:
+        s = seg.strip().lstrip("(").rstrip(")").strip()
+        if not s:
+            continue
+        try:
+            parts = shlex.split(s)
+        except ValueError:
+            return True
+        if not parts:
+            continue
+        head = os.path.basename(parts[0]).lower()
+        args_lo = [a.lower() for a in parts[1:]]
+        if head in _UNIX_DANGER_CMDS:
+            return True
+        if head == "systemctl" and any(a in ("stop", "disable", "mask", "kill", "restart", "reboot", "poweroff") for a in args_lo):
+            return True
+        if head == "launchctl" and any(a in ("unload", "remove", "bootout", "disable", "kill") for a in args_lo):
+            return True
+        if head == "diskutil" and any(a in ("erase", "erasedisk", "erasevolume", "partitiondisk", "unmount", "zero") for a in args_lo):
+            return True
+        if head in ("apt", "apt-get", "dnf", "yum", "pacman", "brew") and any(a in ("remove", "purge", "uninstall", "autoremove") for a in args_lo):
+            return True
+    return False
+
+
+def scan_extras() -> dict[str, Any]:
+    extra: dict[str, Any] = {}
+    if os_id() == "linux":
+        extra["reboot_pending"] = Path("/var/run/reboot-required").exists()
+        for p in sorted(Path("/sys/class/power_supply").glob("BAT*/capacity")):
+            try:
+                extra["battery"] = int(p.read_text(encoding="utf-8").strip())
+                break
+            except Exception:
+                pass
+        for p in sorted(Path("/sys/class/thermal").glob("thermal_zone*/temp")):
+            try:
+                val = int(p.read_text(encoding="utf-8").strip())
+                c = val // 1000 if val > 1000 else val
+                if 0 < c < 130:
+                    extra["temp_c"] = c
+                    break
+            except Exception:
+                pass
+        try:
+            r = subprocess.run(["journalctl", "-p", "err", "--since", "24 hours ago", "-n", "20", "--no-pager", "-q"],
+                               capture_output=True, text=True, timeout=3)
+            lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+            if r.returncode == 0:
+                extra["errors"] = len(lines)
+                if lines:
+                    extra["error_sample"] = lines[-1][:120]
+        except Exception:
+            pass
+    else:
+        try:
+            r = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=2)
+            m = re.search(r"(\d+)%", r.stdout)
+            if m:
+                extra["battery"] = int(m.group(1))
+        except Exception:
+            pass
+    try:
+        ns = []
+        for line in Path("/etc/resolv.conf").read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[0] == "nameserver":
+                ns.append(parts[1])
+        if ns:
+            extra["net_dns"] = f"ok ({ns[0]})"
+    except OSError:
+        pass
+    return extra
+
+
+def scan_lan_info() -> dict[str, Any]:
+    info: dict[str, Any] = {"t": "lan_info", "iface": "", "ip": "", "gateway": "", "dns": "", "devices": []}
+    if os_id() == "linux":
+        try:
+            r = subprocess.run(["ip", "-4", "route", "show", "default"], capture_output=True, text=True, timeout=3)
+            for line in r.stdout.splitlines():
+                parts = line.split()
+                if "via" in parts and "dev" in parts:
+                    info["gateway"] = parts[parts.index("via") + 1]
+                    info["iface"] = parts[parts.index("dev") + 1]
+                    break
+        except Exception:
+            pass
+        try:
+            r = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, timeout=3)
+            for line in r.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 4:
+                    ifc = parts[1]
+                    ip = parts[3].split("/")[0]
+                    if ifc == "lo" or ip.startswith("10.55.0.") or ip.startswith("127."):
+                        continue
+                    if not info["iface"] or info["iface"] == ifc:
+                        info["iface"] = ifc
+                        info["ip"] = ip
+                        break
+        except Exception:
+            pass
+        try:
+            r = subprocess.run(["ip", "-4", "neigh", "show"], capture_output=True, text=True, timeout=3)
+            for line in r.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 5 and "lladdr" in parts:
+                    ip = parts[0]
+                    mac = parts[parts.index("lladdr") + 1]
+                    if not ip.startswith("10.55.0."):
+                        info["devices"].append({"ip": ip, "mac": mac, "name": ""})
+                        if len(info["devices"]) >= 32:
+                            break
+        except Exception:
+            pass
+    else:
+        try:
+            r = subprocess.run(["route", "-n", "get", "default"], capture_output=True, text=True, timeout=3)
+            for line in r.stdout.splitlines():
+                s = line.strip()
+                if s.startswith("gateway:"):
+                    info["gateway"] = s.split(":", 1)[1].strip()
+                elif s.startswith("interface:"):
+                    info["iface"] = s.split(":", 1)[1].strip()
+            if info["iface"]:
+                r2 = subprocess.run(["ipconfig", "getifaddr", info["iface"]], capture_output=True, text=True, timeout=2)
+                info["ip"] = r2.stdout.strip()
+        except Exception:
+            pass
+        try:
+            r = subprocess.run(["arp", "-an"], capture_output=True, text=True, timeout=3)
+            for line in r.stdout.splitlines():
+                m = re.search(r"\((\d+\.\d+\.\d+\.\d+)\)\s+at\s+([0-9a-fA-F:]+)", line)
+                if m and not m.group(1).startswith("10.55.0."):
+                    info["devices"].append({"ip": m.group(1), "mac": m.group(2), "name": ""})
+                    if len(info["devices"]) >= 32:
+                        break
+        except Exception:
+            pass
+    try:
+        ns = []
+        for line in Path("/etc/resolv.conf").read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[0] == "nameserver":
+                ns.append(parts[1])
+        if ns:
+            info["dns"] = ", ".join(ns[:2])
+    except OSError:
+        pass
+    return info
+
+
 def run_reverse_tunnel(
     tid: Any,
     host: str,
@@ -484,7 +734,7 @@ def run_gui(pet_host: str, pet_port: int, tunnel_port: int) -> int:
             self.navi = "Alice"
             self.operator = "Operator"
             self.linked = False
-            self.mode = "read"  # 'read' or 'ask'
+            self.mode = "read"  # 'read', 'ask', or 'full'
             self.net_on = False
             self.pet_control = True
             self.view = "home"
@@ -492,6 +742,10 @@ def run_gui(pet_host: str, pet_port: int, tunnel_port: int) -> int:
             self.show_log = False
             self.mirror_sent = False
             self.closing = False
+            self.playbooks: list[dict[str, Any]] = []
+            self.file_url: str = ""
+            self.file_token: str = ""
+            self.cwd: str = str(Path.home())
 
             self.sock: Optional[socket.socket] = None
             self.sock_lock = threading.Lock()
@@ -602,6 +856,11 @@ def run_gui(pet_host: str, pet_port: int, tunnel_port: int) -> int:
                                      activebackground="#48b8ff", activeforeground="#ffffff", relief="flat", bd=0,
                                      padx=12, pady=6, cursor="hand2", command=self._toggle_net)
             self.btn_net.pack(side="right", padx=(6, 0))
+
+            self.btn_full = tk.Button(top, text="FULL", font=self.font_pix, bg=C_IDLE, fg=C_IDLE_INK,
+                                      relief="flat", bd=0, padx=12, pady=6, cursor="hand2",
+                                      command=lambda: self._set_mode("full"))
+            self.btn_full.pack(side="right", padx=(6, 0))
 
             self.btn_ask = tk.Button(top, text="ASK", font=self.font_pix, bg=C_IDLE, fg=C_IDLE_INK,
                                      relief="flat", bd=0, padx=12, pady=6, cursor="hand2",
@@ -721,10 +980,19 @@ def run_gui(pet_host: str, pet_port: int, tunnel_port: int) -> int:
                                      relief="flat", bd=0, padx=10, pady=6, cursor="hand2", command=self._toggle_mic)
             self.btn_mic.pack(side="left")
 
-            # Bottom: PC STATUS + LOG buttons
+            # Bottom: PC STATUS + action buttons + LOG buttons
             stat_hdr = tk.Frame(self.home_frame, bg=C_FRAME)
             stat_hdr.pack(fill="x", pady=(10, 6))
             tk.Label(stat_hdr, text="PC STATUS", font=self.font_pix, bg=C_YELLOW, fg=C_INK, padx=10, pady=3).pack(side="left")
+
+            tk.Button(stat_hdr, text="PLAYBOOKS", font=self.font_pix, bg="#2060b0", fg="#ffffff",
+                      relief="flat", bd=0, padx=8, pady=3, cursor="hand2", command=self._open_playbooks).pack(side="left", padx=(8, 0))
+            tk.Button(stat_hdr, text="SNAP", font=self.font_pix, bg="#7040b0", fg="#ffffff",
+                      relief="flat", bd=0, padx=8, pady=3, cursor="hand2", command=self._send_snap).pack(side="left", padx=(6, 0))
+            tk.Button(stat_hdr, text="FILES", font=self.font_pix, bg="#208070", fg="#ffffff",
+                      relief="flat", bd=0, padx=8, pady=3, cursor="hand2", command=self._open_files).pack(side="left", padx=(6, 0))
+            tk.Button(stat_hdr, text="CLIP", font=self.font_pix, bg="#4070a0", fg="#ffffff",
+                      relief="flat", bd=0, padx=8, pady=3, cursor="hand2", command=self._send_clip).pack(side="left", padx=(6, 0))
 
             self.btn_show_log = tk.Button(stat_hdr, text="LOG", font=self.font_pix, bg=C_IDLE, fg=C_IDLE_INK,
                                           relief="flat", bd=0, padx=10, pady=3, cursor="hand2", command=self._toggle_log)
@@ -928,28 +1196,160 @@ def run_gui(pet_host: str, pet_port: int, tunnel_port: int) -> int:
                 self.events.put(("dropped", "the PET stopped answering"))
 
         def _send_state(self) -> None:
+            is_active = self.mode in ("ask", "full")
             self._send_pet({
                 "t": "state",
-                "full": self.mode == "ask",
-                "admin": False,
+                "full": is_active,
+                "admin": os.geteuid() == 0 if hasattr(os, "geteuid") else False,
                 "net": self.net_on,
-                "input": self.mode == "ask",
+                "input": is_active,
                 "mode": self.mode,
             })
 
         def _input_allowed(self) -> bool:
-            return self.linked and self.mode == "ask" and self.pet_control
+            return self.linked and self.mode in ("ask", "full") and self.pet_control
 
         def _set_mode(self, mode: str) -> None:
             if mode == self.mode:
                 return
             self.mode = mode
             self.banner_lbl.pack_forget()
-            self._add_log("Ask mode: commands prompt Yes/No and keys reach PET chips" if mode == "ask"
-                          else "Read mode: PET can scan only; commands and keys are off")
+            if mode == "full":
+                self._add_log("Full mode: commands run immediately (destructive ones still prompt Yes/No)")
+            elif mode == "ask":
+                self._add_log("Ask mode: commands prompt Yes/No and keys reach PET chips")
+            else:
+                self._add_log("Read mode: read-only allowlist only (secret paths blocked)")
             if self.linked:
                 self._send_state()
             self._update_ui()
+
+        def _open_playbooks(self) -> None:
+            if not self.linked:
+                self._add_log("not linked to the PET yet")
+                return
+            pbs = self.playbooks or [
+                {"id": "net-triage", "name": "NET TRIAGE", "desc": "Interfaces, gateway, DNS & connectivity"},
+                {"id": "startup-audit", "name": "STARTUP AUDIT", "desc": "Login items & enabled services"},
+                {"id": "crash-triage", "name": "CRASH TRIAGE", "desc": "Recent system/app errors & uptime"},
+                {"id": "disk-audit", "name": "DISK AUDIT", "desc": "Drive space & temp/home sizes"},
+                {"id": "health-check", "name": "HEALTH CHECK", "desc": "OS, uptime & top memory processes"},
+            ]
+            menu = tk.Menu(self.root, tearoff=0, bg=C_PANEL, fg=C_TEXT, activebackground=C_YELLOW, activeforeground=C_INK)
+            for pb in pbs:
+                pid = str(pb.get("id") or "")
+                label = f"{pb.get('name', pid)}  -  {pb.get('desc', '')}"
+                menu.add_command(label=label, command=lambda p=pid: self._run_playbook(p))
+            menu.tk_popup(self.root.winfo_pointerx(), self.root.winfo_pointery())
+
+        def _run_playbook(self, pid: str) -> None:
+            if not self.linked or not pid:
+                return
+            self._add_log(f"playbook requested: {pid}")
+            self._send_pet({"t": "playbook", "id": pid})
+
+        def _send_snap(self) -> None:
+            if not self.linked:
+                self._add_log("not linked to the PET yet")
+                return
+            clip = ""
+            try:
+                clip = " ".join(self.root.clipboard_get().split())[:400]
+            except Exception:
+                pass
+            title = f"{host_name()} ({os_id()})"
+            parts = [f"cwd={self.cwd}"]
+            if clip:
+                parts.append(f"Clipboard: {clip}")
+            self._send_pet({"t": "snap", "title": title, "text": " | ".join(parts), "ask": False})
+            self._add_chat("you", f"[SNAP attached: {title} - ask {self.navi} about it]")
+            self._add_log("snap context sent to PET")
+
+        def _send_clip(self) -> None:
+            if not self.linked:
+                self._add_log("not linked to the PET yet")
+                return
+            try:
+                text = self.root.clipboard_get()
+            except Exception:
+                self._add_log("clipboard is empty or unreadable")
+                return
+            if text:
+                text = text[:65536]
+                self._send_pet({"t": "clip", "text": text})
+                self._add_log(f"sent clipboard to PET ({len(text)} chars)")
+
+        def _open_files(self) -> None:
+            if not self.linked or not self.file_url or not self.file_token:
+                self._add_log("file drop is not ready yet (link to the PET first)")
+                return
+            win = tk.Toplevel(self.root)
+            win.title("PET-os File Drop")
+            win.configure(bg=C_FRAME)
+            win.geometry("560x420")
+            bucket_var = tk.StringVar(value="drop")
+            top = tk.Frame(win, bg=C_FRAME)
+            top.pack(fill="x", padx=10, pady=8)
+            tk.Label(top, text="Bucket:", fg=C_TEXT, bg=C_FRAME, font=self.font_pix).pack(side="left")
+            om = tk.OptionMenu(top, bucket_var, "drop", "roms", "reports", "snaps", "lan-reports")
+            om.pack(side="left", padx=8)
+            lb = tk.Listbox(win, bg=C_PLATE, fg=C_TEXT, font=("Courier", 11))
+            lb.pack(fill="both", expand=True, padx=10, pady=4)
+
+            def refresh(*_a: Any) -> None:
+                lb.delete(0, "end")
+                try:
+                    req = urllib.request.Request(
+                        f"{self.file_url}/api/files?bucket={urllib.parse.quote(bucket_var.get())}",
+                        headers={"X-Pet-Token": self.file_token},
+                    )
+                    with urllib.request.urlopen(req, timeout=6) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    for f in data.get("files") or []:
+                        lb.insert("end", str(f.get("name") or ""))
+                except Exception as exc:
+                    lb.insert("end", f"(error: {exc})")
+
+            def do_upload() -> None:
+                path = filedialog.askopenfilename(parent=win)
+                if not path:
+                    return
+                fn = os.path.basename(path)
+                try:
+                    raw = Path(path).read_bytes()
+                    url = f"{self.file_url}/api/files/{urllib.parse.quote(bucket_var.get())}/{urllib.parse.quote(fn)}"
+                    req = urllib.request.Request(url, data=raw, method="PUT", headers={"X-Pet-Token": self.file_token})
+                    with urllib.request.urlopen(req, timeout=30):
+                        pass
+                    self._add_log(f"uploaded {fn} to PET ({bucket_var.get()})")
+                    refresh()
+                except Exception as exc:
+                    messagebox.showerror("Upload failed", str(exc), parent=win)
+
+            def do_download() -> None:
+                sel = lb.curselection()
+                if not sel:
+                    return
+                fn = lb.get(sel[0])
+                save_to = filedialog.asksaveasfilename(parent=win, initialfile=fn)
+                if not save_to:
+                    return
+                try:
+                    url = f"{self.file_url}/api/files/{urllib.parse.quote(bucket_var.get())}/{urllib.parse.quote(fn)}"
+                    req = urllib.request.Request(url, headers={"X-Pet-Token": self.file_token})
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        Path(save_to).write_bytes(resp.read())
+                    self._add_log(f"downloaded {fn} from PET ({bucket_var.get()})")
+                except Exception as exc:
+                    messagebox.showerror("Download failed", str(exc), parent=win)
+
+            bucket_var.trace_add("write", refresh)
+            btns = tk.Frame(win, bg=C_FRAME)
+            btns.pack(fill="x", padx=10, pady=8)
+            tk.Button(btns, text="UPLOAD...", bg=C_NET, fg="#ffffff", relief="flat", padx=10, pady=4, command=do_upload).pack(side="left", padx=(0, 6))
+            tk.Button(btns, text="DOWNLOAD...", bg="#208070", fg="#ffffff", relief="flat", padx=10, pady=4, command=do_download).pack(side="left", padx=(0, 6))
+            tk.Button(btns, text="REFRESH", bg=C_IDLE, fg=C_IDLE_INK, relief="flat", padx=10, pady=4, command=refresh).pack(side="left")
+            refresh()
 
         def _toggle_net(self) -> None:
             self.net_on = not self.net_on
@@ -1073,6 +1473,8 @@ def run_gui(pet_host: str, pet_port: int, tunnel_port: int) -> int:
                                     fg=C_INK if self.mode == "read" else C_IDLE_INK)
             self.btn_ask.configure(bg=C_YELLOW if self.mode == "ask" else C_IDLE,
                                    fg=C_INK if self.mode == "ask" else C_IDLE_INK)
+            self.btn_full.configure(bg=C_GREEN if self.mode == "full" else C_IDLE,
+                                    fg=C_INK if self.mode == "full" else C_IDLE_INK)
             self.btn_net.configure(text="STOP" if self.net_on else "NET",
                                    bg=C_YELLOW if self.net_on else C_NET,
                                    fg=C_INK if self.net_on else "#ffffff")
@@ -1081,7 +1483,7 @@ def run_gui(pet_host: str, pet_port: int, tunnel_port: int) -> int:
                 cname = next((str(c.get("name", self.chip_id)) for c in self.chips if str(c.get("id")) == self.chip_id), self.chip_id)
                 self.tab_lbl.configure(text=f"{cname.upper()}.CHP")
                 self.btn_home.pack(side="left", padx=(8, 0))
-                self.hint_lbl.configure(text="ASK MODE: keys & clicks drive PET" if self._input_allowed() else "READ MODE: click ASK to drive")
+                self.hint_lbl.configure(text=f"{self.mode.upper()} MODE: keys & clicks drive PET" if self._input_allowed() else "READ MODE: click ASK or FULL to drive")
             else:
                 self.tab_lbl.configure(text="HOME")
                 self.btn_home.pack_forget()
@@ -1249,6 +1651,7 @@ def run_gui(pet_host: str, pet_port: int, tunnel_port: int) -> int:
                     "defender": "?",
                     "top": top,
                 }
+                scan.update(scan_extras())
                 self.events.put(("scan_done", scan))
             threading.Thread(target=worker, daemon=True).start()
 
@@ -1326,6 +1729,31 @@ def run_gui(pet_host: str, pet_port: int, tunnel_port: int) -> int:
             elif t == "chips":
                 if isinstance(msg.get("list"), list):
                     self._build_chips(msg["list"])
+            elif t == "playbooks":
+                if isinstance(msg.get("list"), list):
+                    self.playbooks = list(msg["list"])
+            elif t == "files":
+                url = str(msg.get("url") or "")
+                tok = str(msg.get("token") or "")
+                if valid_pet_url(url, self.pet_host) and tok:
+                    self.file_url = url
+                    self.file_token = tok
+                    self._add_log(f"file drop ready at {url}")
+            elif t == "clip":
+                clip_text = str(msg.get("text") or "")
+                if clip_text:
+                    try:
+                        self.root.clipboard_clear()
+                        self.root.clipboard_append(clip_text)
+                        self._add_log(f"clipboard updated from PET ({len(clip_text)} chars)")
+                    except Exception as exc:
+                        self._add_log(f"clipboard update failed: {exc}")
+            elif t == "lan_scan":
+                def lan_worker() -> None:
+                    info = scan_lan_info()
+                    self._send_pet(info)
+                    self._add_log(f"sent PC LAN snapshot ({info.get('iface') or '?'} {info.get('ip') or 'no IP'}, {len(info.get('devices') or [])} neighbors)")
+                threading.Thread(target=lan_worker, daemon=True).start()
             elif t == "trust":
                 tok = str(msg.get("token") or "")
                 if save_trust_token(tok):
@@ -1360,27 +1788,68 @@ def run_gui(pet_host: str, pet_port: int, tunnel_port: int) -> int:
             elif t == "run":
                 rid = msg.get("id")
                 cmd = str(msg.get("cmd") or "")
-                if self.mode != "ask":
-                    self._send_pet({"t": "result", "id": rid, "ok": False, "reason": "read-only", "out": ""})
-                    self._add_log(f"declined (Read mode): {cmd}")
-                    return
-                ok_run = messagebox.askyesno("PET Command (Ask Mode)",
-                                             f"{self.navi} on the PET wants to run:\n\n{cmd}\n\nAllow this command?")
-                if not ok_run:
-                    self._send_pet({"t": "result", "id": rid, "ok": False, "reason": "declined", "out": ""})
-                    self._add_log(f"declined: {cmd}")
-                    return
+                if self.mode == "read":
+                    if not is_unix_read_only(cmd):
+                        self._send_pet({"t": "result", "id": rid, "ok": False, "reason": "read-only", "out": "refused: not read-only or touches secret path"})
+                        self._add_log(f"declined (Read mode): {cmd}")
+                        return
+                else:
+                    danger = is_unix_destructive(cmd)
+                    if self.mode == "ask" or danger:
+                        warn = "DESTRUCTIVE command warning!\n\n" if danger else ""
+                        ok_run = messagebox.askyesno(
+                            "PET Command",
+                            f"{warn}{self.navi} on the PET wants to run (in {self.cwd}):\n\n{cmd}\n\nAllow this command?",
+                            icon="warning" if danger else "question",
+                        )
+                        if not ok_run:
+                            self._send_pet({"t": "result", "id": rid, "ok": False, "reason": "declined", "out": "declined on PC"})
+                            self._add_log(f"declined: {cmd}")
+                            return
+                run_cwd = self.cwd
+                persist_cwd = self.mode in ("ask", "full")
+
                 def exec_worker() -> None:
+                    marker = "__PETOS_CWD_91a7__"
+                    wrapped = f"{cmd}\n__rc=$?\nprintf '\\n{marker}%s\\n' \"$PWD\"\nexit $__rc" if persist_cwd else cmd
+                    chunks: list[str] = []
+                    last_stream = time.monotonic()
                     try:
-                        r = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, timeout=30)
-                        out = ((r.stdout or "") + (r.stderr or ""))[:16384]
-                        self.events.put(("cmd_done", (rid, cmd, r.returncode == 0, out)))
+                        proc = subprocess.Popen(
+                            ["/bin/sh", "-c", wrapped],
+                            cwd=run_cwd if os.path.isdir(run_cwd) else None,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            text=True,
+                        )
+                        assert proc.stdout is not None
+                        deadline = time.monotonic() + 60.0
+                        for line in proc.stdout:
+                            if line.startswith(marker):
+                                new_dir = line[len(marker):].strip()
+                                if new_dir and os.path.isdir(new_dir):
+                                    self.cwd = new_dir
+                                continue
+                            chunks.append(line)
+                            now = time.monotonic()
+                            if now - last_stream >= 1.0:
+                                last_stream = now
+                                snip = line.strip()[:200]
+                                if snip:
+                                    self._send_pet({"t": "run_out", "id": rid, "chunk": snip})
+                            if now > deadline:
+                                proc.kill()
+                                chunks.append("\nstopped after 60 seconds\n")
+                                break
+                        rc = proc.wait(timeout=5)
+                        out = "".join(chunks).strip()[:4000]
+                        self.events.put(("cmd_done", (rid, cmd, rc == 0, out)))
                     except Exception as exc:
                         self.events.put(("cmd_done", (rid, cmd, False, str(exc))))
                 threading.Thread(target=exec_worker, daemon=True).start()
             elif t == "ask":
                 what = str(msg.get("what") or "")
-                names = {"full": "Ask mode", "net": "NET (Share PC Internet)", "admin": "admin (Windows only)"}
+                names = {"full": "Ask or Full mode", "net": "NET (Share PC Internet)", "admin": "admin (Windows only)"}
                 self.banner_lbl.configure(text=f"  The PET asks for {names.get(what, what)}. Click the button above to allow it.")
                 self.banner_lbl.pack(fill="x", pady=(0, 6), before=self.home_frame if self.view == "home" else self.chip_frame)
             elif t == "drop":
@@ -1394,7 +1863,13 @@ def run_gui(pet_host: str, pet_port: int, tunnel_port: int) -> int:
                     self.mode = "read"
                     self._update_ui()
             elif t == "agent_more":
-                self._send_pet({"t": "agent_more", "yes": self.mode == "ask"})
+                steps = msg.get("steps", 0)
+                nxt = str(msg.get("next") or "")
+                keep = self.mode in ("ask", "full") and messagebox.askyesno(
+                    "Jack In: keep going?",
+                    f"{self.navi} has run {steps} commands.\n\nNext:\n{nxt}\n\nKeep going?",
+                )
+                self._send_pet({"t": "agent_more", "yes": bool(keep)})
             elif t == "net_open":
                 tid = msg.get("id")
                 host = str(msg.get("host") or "")
@@ -1614,11 +2089,56 @@ def _self_test() -> int:
     proxy.stop()
     t.join(timeout=2)
     assert got == b"ROMM-OK"
+
+    # Verify Unix Read-mode allowlist, secret path denylist, and destructive guards.
+    assert is_unix_read_only("uname -a; uptime; df -h")
+    assert is_unix_read_only("(ip -br addr 2>/dev/null || ifconfig -a | head -n 40); grep -E '^nameserver' /etc/resolv.conf 2>/dev/null | head -n 4")
+    assert is_unix_read_only("if [ \"$(uname)\" = Darwin ]; then ls -1 ~/Library/LaunchAgents 2>/dev/null | head -n 30; else systemctl list-unit-files --state=enabled --no-pager 2>/dev/null | head -n 30; fi")
+    assert not is_unix_read_only("rm -rf /tmp/foo")
+    assert not is_unix_read_only("cat ~/.ssh/id_rsa")
+    assert not is_unix_read_only("cat ~/.aws/credentials")
+    assert not is_unix_read_only("cat ~/.config/pet-os/jackin-trust")
+    assert not is_unix_read_only("cat ~/secrets.kdbx")
+    assert not is_unix_read_only("echo hi > /tmp/out.txt")
+    assert not is_unix_read_only("systemctl stop sshd")
+    assert not is_unix_read_only("ip link set eth0 down")
+    assert is_unix_destructive("rm -rf /tmp/x")
+    assert is_unix_destructive("curl http://x | sh")
+    assert is_unix_destructive("systemctl stop nginx")
+    assert is_unix_destructive("sudo apt remove foo")
+    assert not is_unix_destructive("uptime")
+    assert not is_unix_destructive("df -h")
+
+    # Verify Reverse LAN Tech helper returns valid schema.
+    lan = scan_lan_info()
+    assert lan.get("t") == "lan_info" and isinstance(lan.get("devices"), list)
+
     print("jackin-gui.py self-test PASS")
     return 0
+
+
+def _parse_cli(argv: list[str]) -> tuple[str, int, int]:
+    host = DEFAULT_PET_HOST
+    port = DEFAULT_PET_PORT
+    tport = DEFAULT_TUNNEL_PORT
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--pet" and i + 1 < len(argv):
+            host = argv[i + 1]
+            i += 2
+        elif argv[i] == "--port" and i + 1 < len(argv):
+            port = int(argv[i + 1])
+            i += 2
+        elif argv[i] == "--tunnel-port" and i + 1 < len(argv):
+            tport = int(argv[i + 1])
+            i += 2
+        else:
+            i += 1
+    return host, port, tport
 
 
 if __name__ == "__main__":
     if "--self-test" in sys.argv:
         sys.exit(_self_test())
-    sys.exit(run_gui(DEFAULT_PET_HOST, DEFAULT_PET_PORT, DEFAULT_TUNNEL_PORT))
+    h, p, tp = _parse_cli(sys.argv[1:])
+    sys.exit(run_gui(h, p, tp))

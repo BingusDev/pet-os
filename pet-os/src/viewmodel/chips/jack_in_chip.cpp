@@ -162,6 +162,13 @@ const std::string& host() {
 void send(const std::string& json) {
     if (connected()) g_jack->send_line(json);
 }
+const std::string& clipboard() {
+    static const std::string none;
+    return g_jack ? g_jack->clipboard() : none;
+}
+void send_clipboard(const std::string& text) {
+    if (connected()) g_jack->send_clipboard(text);
+}
 std::string relay_file(const std::string& upstream_url, const std::vector<std::string>& headers,
                        const std::string& name) {
     return connected() ? g_jack->relay_file(upstream_url, headers, name) : "";
@@ -170,12 +177,17 @@ std::string relay_site(const std::string& origin, const std::vector<std::string>
     return connected() ? g_jack->relay_site(origin, headers, path) : "";
 }
 bool take_progress(Progress& progress) { return g_jack && g_jack->take_progress(progress); }
+void request_pc_lan() {
+    if (connected()) g_jack->request_pc_lan();
+}
+bool take_pc_lan(PcLanInfo& info) { return g_jack && g_jack->take_pc_lan(info); }
 }  // namespace pc_link
 
 std::string JackInChip::relay_file(const std::string& upstream_url, const std::vector<std::string>& headers,
                                    const std::string& name) {
+    const std::string listen = active_listen_address();
     if (!media_.running()) {
-        const std::string error = media_.start(config_.jack_listen, config_.jack_media_port);
+        const std::string error = media_.start(listen, config_.jack_media_port);
         if (!error.empty()) {
             note("media relay: " + error, LogLine::Kind::Fail);
             return "";
@@ -183,14 +195,15 @@ std::string JackInChip::relay_file(const std::string& upstream_url, const std::v
     }
     const std::string path = media_.add_file(upstream_url, headers, name);
     if (path.empty()) return "";
-    return "http://" + config_.jack_listen + ":" + std::to_string(config_.jack_media_port) + path;
+    return "http://" + listen + ":" + std::to_string(config_.jack_media_port) + path;
 }
 
 std::string JackInChip::relay_site(const std::string& origin, const std::vector<std::string>& headers,
                                    const std::string& path) {
+    const std::string listen = active_listen_address();
     const int port = config_.jack_media_port + 1;
     if (!site_.running()) {
-        const std::string error = site_.start(config_.jack_listen, port);
+        const std::string error = site_.start(listen, port);
         if (!error.empty()) {
             note("web relay: " + error, LogLine::Kind::Fail);
             return "";
@@ -198,7 +211,7 @@ std::string JackInChip::relay_site(const std::string& origin, const std::vector<
     }
     const std::string gate = site_.set_site(origin, headers, path);
     if (gate.empty()) return "";
-    return "http://" + config_.jack_listen + ":" + std::to_string(port) + gate;
+    return "http://" + listen + ":" + std::to_string(port) + gate;
 }
 
 bool JackInChip::take_progress(pc_link::Progress& progress) {
@@ -208,8 +221,59 @@ bool JackInChip::take_progress(pc_link::Progress& progress) {
     return true;
 }
 
+void JackInChip::request_pc_lan() {
+    if (!connected_) return;
+    send(R"({"t":"lan_scan"})");
+    note("requested PC LAN info");
+}
+
+bool JackInChip::take_pc_lan(pc_link::PcLanInfo& info) {
+    if (pc_lan_.empty()) return false;
+    info = std::move(pc_lan_.front());
+    pc_lan_.pop_front();
+    return true;
+}
+
 bool JackInChip::pc_capable(const std::string& chip_id) {
     return find_pc_chip(chip_id) != nullptr;
+}
+
+bool JackInChip::is_unix_os(const std::string& os) {
+    std::string lo = os;
+    std::transform(lo.begin(), lo.end(), lo.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return lo.find("mac") != std::string::npos || lo.find("darwin") != std::string::npos ||
+           lo.find("linux") != std::string::npos || lo.find("ubuntu") != std::string::npos ||
+           lo.find("debian") != std::string::npos || lo.find("fedora") != std::string::npos ||
+           lo.find("arch") != std::string::npos || lo.find("bsd") != std::string::npos ||
+           lo.find("unix") != std::string::npos;
+}
+
+const std::vector<JackInChip::Playbook>& JackInChip::playbooks() {
+    static const std::vector<Playbook> list = {
+        {"net-triage", "NET TRIAGE", "Interfaces, gateway, DNS & connectivity",
+         "ipconfig /all; Test-NetConnection 1.1.1.1 -Port 443 -InformationLevel Quiet; Resolve-DnsName cloudflare.com -ErrorAction SilentlyContinue | Select-Object -First 3",
+         "(ip -br addr 2>/dev/null || ifconfig -a | head -n 40); (ip route 2>/dev/null || netstat -rn | head -n 20); grep -E '^nameserver' /etc/resolv.conf 2>/dev/null | head -n 4"},
+        {"startup-audit", "STARTUP AUDIT", "Login items & enabled background services",
+         "Get-CimInstance Win32_StartupCommand | Select-Object Name, Location, Command | Format-Table -AutoSize",
+         "if [ \"$(uname)\" = Darwin ]; then ls -1 ~/Library/LaunchAgents /Library/LaunchAgents 2>/dev/null | head -n 30; else systemctl list-unit-files --state=enabled --no-pager 2>/dev/null | head -n 30; fi"},
+        {"crash-triage", "CRASH TRIAGE", "Recent system/app errors & uptime",
+         "Get-WinEvent -FilterHashtable @{LogName='System','Application'; Level=1,2} -MaxEvents 12 -ErrorAction SilentlyContinue | Select-Object TimeCreated, ProviderName, Id, Message | Format-Table -Wrap",
+         "uptime; if [ \"$(uname)\" = Darwin ]; then log show --last 30m --style compact --predicate 'messageType == 16' 2>/dev/null | tail -n 15; else journalctl -p err -n 15 --no-pager 2>/dev/null || dmesg | tail -n 15; fi"},
+        {"disk-audit", "DISK AUDIT", "Drive space & temp/home folder sizes",
+         "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object DeviceID, @{N='FreeGB';E={[int]($_.FreeSpace/1GB)}}, @{N='SizeGB';E={[int]($_.Size/1GB)}}; Get-ChildItem $env:TEMP -ErrorAction SilentlyContinue | Measure-Object Length -Sum",
+         "df -h; du -sh /tmp ~/* 2>/dev/null | sort -hr | head -n 10"},
+        {"health-check", "HEALTH CHECK", "OS, uptime, security & top memory processes",
+         "Get-CimInstance Win32_OperatingSystem | Select-Object Caption, LastBootUpTime, FreePhysicalMemory; Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, AntivirusSignatureLastUpdated; Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 8 Name, Id",
+         "uname -a; uptime; (free -h 2>/dev/null || vm_stat | head -n 10); ps -eo pid,pcpu,pmem,comm | head -n 12"},
+    };
+    return list;
+}
+
+const JackInChip::Playbook* JackInChip::find_playbook(const std::string& id) {
+    for (const auto& pb : playbooks()) {
+        if (id == pb.id) return &pb;
+    }
+    return nullptr;
 }
 
 JackInChip::JackInChip(model::PetConfig config)
@@ -219,8 +283,10 @@ JackInChip::JackInChip(model::PetConfig config)
 
 JackInChip::~JackInChip() {
     if (g_jack == this) g_jack = nullptr;
+    web_hud_.close();
     media_.stop();
     site_.stop();
+    file_drop_.stop();
     relay_.stop();
     if (sharing_) platform::jack::set_proxy_env("");
     if (usb_want_up_ && !config_.jack_gadget_down.empty()) {
@@ -261,6 +327,9 @@ void JackInChip::leave() {
     // Leaving the chip ends the session and gives the USB port back.
     if (connected_) jack_out("PET left JACK IN");
     server_.close();
+    lan_server_.close();
+    web_hud_.close();
+    client_kind_ = ClientKind::None;
     submit_gadget(false);
     usb_ok_ = false;
     usb_status_.clear();
@@ -305,19 +374,32 @@ void JackInChip::submit_gadget(bool up) {
 }
 
 void JackInChip::try_listen() {
-    if (server_.listening()) return;
-    listen_error_ = server_.listen(config_.jack_listen, config_.jack_port);
+    if (!server_.listening()) {
+        listen_error_ = server_.listen(config_.jack_listen, config_.jack_port);
+    }
+    if (!config_.jack_lan_listen.empty() && !lan_server_.listening()) {
+        const std::string err = lan_server_.listen(config_.jack_lan_listen, config_.jack_lan_port);
+        if (!err.empty()) LOG_WARN("wireless jack-in listen failed on {}:{}: {}", config_.jack_lan_listen, config_.jack_lan_port, err);
+    }
+    if (config_.jack_web_hud && config_.jack_web_port >= 0 && !web_hud_.listening()) {
+        const std::string err = web_hud_.listen(config_.jack_listen, config_.jack_web_port);
+        if (!err.empty()) LOG_WARN("web hud listen failed on {}:{}: {}", config_.jack_listen, config_.jack_web_port, err);
+    }
 }
 
 // --- PC -> PET -------------------------------------------------------------------
 
-void JackInChip::on_line(const std::string& line) {
+void JackInChip::on_line(const std::string& line, bool from_lan) {
     platform::json::Value msg;
     if (!platform::json::parse(line, msg) || !msg.is_object()) return;
     const std::string t = msg["t"].str();
     if (t != "hello" && !connected_) return;
     if (t == "hello") {
+        const ClientKind incoming =
+            from_lan ? ClientKind::LanTcp
+                     : (client_kind_ == ClientKind::WebHud ? ClientKind::WebHud : ClientKind::UsbTcp);
         reset_session();
+        client_kind_ = incoming;
         connected_ = true;
         host_ = msg["host"].str("PC");
         os_ = msg["os"].str();
@@ -326,10 +408,6 @@ void JackInChip::on_line(const std::string& line) {
         full_ = msg["full"].boolean();
         input_ok_ = msg["input"].boolean(false);
         mode_ = msg["mode"].str(full_ ? "full" : "read");
-        view_ = View::Session;
-        session_lines_ = 0;
-        session_began_ = now_text();
-        note("linked to " + host_ + (admin_ ? " (admin)" : "") + (full_ ? ", full access" : ", read-only"));
         // A token Holden gave this PC with [T]: chip control is on from the start.
         // (With ask_on_pet=on; Terminal keeps its own [K].) A token the PET no longer knows is dropped there too.
         const std::string token = msg["trust"].str();
@@ -341,11 +419,30 @@ void JackInChip::on_line(const std::string& line) {
             if (trusted_) {
                 trusted_token_ = list[static_cast<size_t>(idx)].token;
                 pc_control_ = true;
-                note("trusted PC: it may open chips and talk to " + model::navi_name());
-            } else {
+            } else if (!from_lan) {
                 send(R"({"t":"trust","token":""})");
             }
         }
+        // Wireless / Tailscale Jack In strictly requires a [T] trusted PC token.
+        if (from_lan && !trusted_) {
+            note("rejected untrusted wireless Jack In from " + host_, LogLine::Kind::Fail);
+            send(R"json({"t":"jackout","why":"Wireless Jack In requires a trusted PC ([T] over USB first)"})json");
+            flush_active(200);
+            drop_active_client();
+            reset_session();
+            view_ = View::Waiting;
+            touch();
+            return;
+        }
+        view_ = View::Session;
+        session_lines_ = 0;
+        session_began_ = now_text();
+        const char* transport = client_kind_ == ClientKind::LanTcp   ? " (LAN)"
+                                : client_kind_ == ClientKind::WebHud ? " (Web HUD)"
+                                                                     : "";
+        note("linked to " + host_ + transport + (admin_ ? " (admin)" : "") +
+             (full_ ? ", full access" : ", read-only"));
+        if (trusted_) note("trusted PC: it may open chips and talk to " + model::navi_name());
         // The PET has no battery clock: a trusted PC may set it, any PC may fix one that is certainly wrong.
         const long long pc_time = msg["time"].integer(0);
         if (pc_time > 0 && !config_.clock_set.empty() &&
@@ -356,6 +453,8 @@ void JackInChip::on_line(const std::string& line) {
         send_pet();
         send_navi();
         send_chips();
+        send_playbooks();
+        if (pc_control_) send_files_info();
     } else if (t == "scan") {
         scan_ = Scan{};
         scan_.have = true;
@@ -366,6 +465,12 @@ void JackInChip::on_line(const std::string& line) {
         scan_.startup = as_int(msg["startup"]);
         scan_.defender = msg["defender"].str("?");
         scan_.defender_since = msg["defender_since"].str();
+        scan_.reboot_pending = msg["reboot_pending"].boolean(false);
+        scan_.battery = as_int(msg["battery"]);
+        scan_.temp_c = as_int(msg["temp_c"]);
+        scan_.net_dns = AliceViewModel::screen_text(first_line(msg["net_dns"].str()));
+        scan_.recent_errors = as_int(msg["errors"]);
+        scan_.error_sample = AliceViewModel::screen_text(first_line(msg["error_sample"].str()));
         for (const auto& hog : msg["top"].items()) {
             scan_.top.push_back({hog["name"].str("?"), as_int(hog["mb"])});
         }
@@ -464,6 +569,90 @@ void JackInChip::on_line(const std::string& line) {
         // A command the PC app ran itself (the read-only scan, or one clicked there).
         const std::string text = first_line(msg["text"].str());
         if (!text.empty()) note("> " + text, msg["ok"].boolean(true) ? LogLine::Kind::Ok : LogLine::Kind::Fail);
+    } else if (t == "run_out") {
+        // Streaming output chunk from an in-flight command on the PC.
+        const std::string chunk = AliceViewModel::screen_text(first_line(msg["chunk"].str()));
+        if (!chunk.empty()) note("  ... " + chunk);
+    } else if (t == "snap") {
+        // Opt-in active-window / screen context snapshot sent from the PC.
+        const std::string title = AliceViewModel::screen_text(first_line(msg["title"].str()));
+        const std::string text = trim(msg["text"].str());
+        std::string ctx;
+        if (!title.empty()) ctx = "Window: " + title;
+        if (!text.empty()) ctx += (ctx.empty() ? "" : " | ") + text.substr(0, 1200);
+        const std::string img_b64 = msg["image"].str();
+        last_snap_path_.clear();
+        if (!img_b64.empty()) {
+            std::string raw;
+            if (platform::jack::base64_decode(img_b64, raw) && !raw.empty() && raw.size() <= kMaxSnapImageBytes) {
+                const std::string dir = state_dir();
+                if (!dir.empty()) {
+                    std::error_code ec;
+                    const std::filesystem::path snap_dir = std::filesystem::path(dir) / "jack-snaps";
+                    std::filesystem::create_directories(snap_dir, ec);
+                    if (!ec) {
+                        const std::time_t now = std::time(nullptr);
+                        std::tm tm{};
+                        localtime_r(&now, &tm);
+                        char stamp[32];
+                        std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &tm);
+                        const bool is_jpg = raw.size() >= 2 && static_cast<unsigned char>(raw[0]) == 0xff &&
+                                            static_cast<unsigned char>(raw[1]) == 0xd8;
+                        const std::filesystem::path path =
+                            snap_dir / (jack_store::safe_host(host_) + "-" + stamp + (is_jpg ? ".jpg" : ".png"));
+                        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+                        if (out && out.write(raw.data(), static_cast<std::streamsize>(raw.size()))) {
+                            last_snap_path_ = path.string();
+                        }
+                    }
+                }
+            }
+        }
+        if (!ctx.empty()) {
+            pending_context_ = ctx;
+            note("snap attached: " + (title.empty() ? first_line(ctx) : title));
+        } else if (!last_snap_path_.empty()) {
+            note("snap image saved: " + last_snap_path_);
+        }
+        if (msg["ask"].boolean(false) && pc_control_ && !chat_waiting_ && !pending_context_.empty()) {
+            const std::string snap_ctx = std::move(pending_context_);
+            pending_context_.clear();
+            agent_running_ = true;
+            agent_steps_ = 0;
+            agent_id_ = 0;
+            agent_limit_ = agent_cap(mode_);
+            agent_held_.clear();
+            active_playbook_.clear();
+            ask_chat(chat_prompt(host_, os_, admin_, mode_, scan_,
+                                 "Look at this active window/screen snapshot and explain any issue or next step.",
+                                 snap_ctx));
+        }
+    } else if (t == "playbook") {
+        run_playbook(msg["id"].str());
+    } else if (t == "clip") {
+        const std::string text = msg["text"].str();
+        if (!text.empty()) {
+            clipboard_ = text.size() > kMaxClipboardBytes ? text.substr(0, kMaxClipboardBytes) : text;
+            const std::string preview = AliceViewModel::screen_text(first_line(clipboard_));
+            note("clipboard from PC: " + (preview.size() > 36 ? preview.substr(0, 36) + "..." : preview));
+            status_ = "Clipboard synced from PC (" + std::to_string(clipboard_.size()) + " B)";
+        }
+    } else if (t == "lan_info") {
+        pc_link::PcLanInfo info;
+        info.host = host_;
+        info.iface = AliceViewModel::screen_text(first_line(msg["iface"].str()));
+        info.ip = AliceViewModel::screen_text(first_line(msg["ip"].str()));
+        info.gateway = AliceViewModel::screen_text(first_line(msg["gateway"].str()));
+        info.dns = AliceViewModel::screen_text(first_line(msg["dns"].str()));
+        for (const auto& d : msg["devices"].items()) {
+            pc_link::PcLanDevice dev;
+            dev.ip = AliceViewModel::screen_text(first_line(d["ip"].str()));
+            dev.mac = AliceViewModel::screen_text(first_line(d["mac"].str()));
+            dev.name = AliceViewModel::screen_text(first_line(d["name"].str()));
+            if (!dev.ip.empty()) info.devices.push_back(std::move(dev));
+        }
+        note("PC LAN: " + (info.ip.empty() ? "no IP" : info.ip) + " (" + std::to_string(info.devices.size()) + " neighbors)");
+        if (pc_lan_.size() < 8) pc_lan_.push_back(std::move(info));
     } else if (t == "result") {
         const int id = static_cast<int>(msg["id"].integer());
         const bool ok = msg["ok"].boolean();
@@ -479,7 +668,14 @@ void JackInChip::on_line(const std::string& line) {
                 agent_stop("busy");
             } else {
                 note(model::navi_name() + " reads the output (step " + std::to_string(agent_steps_) + ")");
-                ask_chat(output_prompt(mode_, agent_cmd_, ok, msg["reason"].str(), msg["out"].str()));
+                std::string prompt = output_prompt(mode_, agent_cmd_, ok, msg["reason"].str(), msg["out"].str());
+                if (!active_playbook_.empty()) {
+                    prompt = "[Playbook " + active_playbook_ + " on " + host_ + " (" + (os_.empty() ? "PC" : os_) +
+                             ") — summarize findings and suggest at most one safe follow-up/fix with undo note if needed] " +
+                             prompt;
+                    active_playbook_.clear();
+                }
+                ask_chat(prompt);
             }
         }
     } else if (t == "chat" || t == "voice") {
@@ -501,8 +697,12 @@ void JackInChip::on_line(const std::string& line) {
             const std::string text = trim(msg["text"].str());
             if (!text.empty()) {
                 note(config_.jack_operator + ": " + AliceViewModel::screen_text(text));
-                // Say so when the bridge's 600 characters won't hold all of it.
-                const std::string prompt = chat_prompt(host_, mode_, text);
+                std::string ctx = trim(msg["context"].str());
+                if (ctx.empty() && !pending_context_.empty()) {
+                    ctx = std::move(pending_context_);
+                    pending_context_.clear();
+                }
+                const std::string prompt = chat_prompt(host_, os_, admin_, mode_, scan_, text, ctx);
                 if (clip_for_bridge(prompt).size() < prompt.size()) {
                     note("that message was too long: " + model::navi_name() + " only got the start of it", LogLine::Kind::Fail);
                 }
@@ -511,22 +711,29 @@ void JackInChip::on_line(const std::string& line) {
                 agent_id_ = 0;
                 agent_limit_ = agent_cap(mode_);
                 agent_held_.clear();
-                ask_chat(chat_prompt(host_, mode_, text));
+                active_playbook_.clear();
+                ask_chat(prompt);
             }
         } else {
             std::string wav;
             if (platform::jack::base64_decode(msg["wav"].str(), wav) && wav.size() > 44) {
                 note(config_.jack_operator + ": (voice, " + std::to_string(wav.size() / 32000) + " s)");
+                std::string ctx;
+                if (!pending_context_.empty()) {
+                    ctx = std::move(pending_context_);
+                    pending_context_.clear();
+                }
                 agent_running_ = true;
                 agent_steps_ = 0;
                 agent_id_ = 0;
                 agent_limit_ = agent_cap(mode_);
                 agent_held_.clear();
+                active_playbook_.clear();
                 chat_waiting_ = true;
                 alice_waiting_ = true;
-                // The same header a typed message gets, so Alice knows the access mode and the CMD: rule.
+                // The same header a typed message gets, so Alice knows the OS, access mode and the CMD: rule.
                 chat_.run([config = config_, wav = std::move(wav), gen = chat_generation_,
-                           prefix = chat_prompt(host_, mode_, "")]() {
+                           prefix = chat_prompt(host_, os_, admin_, mode_, scan_, "", ctx)]() {
                     return std::make_pair(gen, bridge_voice(config, wav, prefix));
                 });
             } else {
@@ -549,7 +756,7 @@ void JackInChip::on_line(const std::string& line) {
         note("PC app closed (" + why + ")");
         // "admin handover" is the same visit going on in the elevated app.
         if (why != "admin handover") end_session("PC app closed (" + why + ")");
-        server_.drop_client();
+        drop_active_client();
         reset_session();
         view_ = View::Waiting;
     }
@@ -558,6 +765,7 @@ void JackInChip::on_line(const std::string& line) {
 
 void JackInChip::reset_session() {
     connected_ = false;
+    client_kind_ = ClientKind::None;
     full_ = admin_ = false;
     asked_full_ = asked_admin_ = asked_net_ = false;
     if (sharing_) set_sharing(false);
@@ -574,6 +782,10 @@ void JackInChip::reset_session() {
     agent_id_ = 0;
     agent_cmd_.clear();
     agent_held_.clear();
+    pending_context_.clear();
+    last_snap_path_.clear();
+    active_playbook_.clear();
+    clipboard_.clear();
     mode_ = "read";
     input_ok_ = false;
     // Nothing is asked for on the PET unless [jackin] ask_on_pet=on.
@@ -591,7 +803,9 @@ void JackInChip::reset_session() {
     pc_chip_.clear();
     media_.stop();
     site_.stop();
+    file_drop_.stop();
     progress_.clear();
+    pc_lan_.clear();
     opening_.clear();
     inputs_.clear();
     last_px_.clear();
@@ -608,7 +822,7 @@ void JackInChip::set_sharing(bool on) {
     if (on) {
         auto opens = opens_;
         const std::string error = relay_.start(
-            "127.0.0.1", config_.jack_proxy_port, config_.jack_listen, config_.jack_tunnel_port,
+            "127.0.0.1", config_.jack_proxy_port, active_listen_address(), config_.jack_tunnel_port,
             [opens](int id, const std::string& host, int port) {
                 std::lock_guard<std::mutex> lock(opens->mutex);
                 opens->lines.push_back("{\"t\":\"net_open\",\"id\":" + std::to_string(id) + ",\"host\":\"" +
@@ -637,12 +851,40 @@ void JackInChip::set_sharing(bool on) {
 
 // --- PET -> PC -------------------------------------------------------------------
 
+bool JackInChip::send_active(const std::string& json, bool droppable) {
+    switch (client_kind_) {
+    case ClientKind::LanTcp: return lan_server_.send(json, droppable);
+    case ClientKind::WebHud: return web_hud_.send(json, droppable);
+    case ClientKind::UsbTcp:
+    case ClientKind::None: return server_.send(json, droppable);
+    }
+    return false;
+}
+
+void JackInChip::flush_active(int timeout_ms) {
+    switch (client_kind_) {
+    case ClientKind::LanTcp: lan_server_.flush(timeout_ms); break;
+    case ClientKind::WebHud: web_hud_.flush(timeout_ms); break;
+    case ClientKind::UsbTcp:
+    case ClientKind::None: server_.flush(timeout_ms); break;
+    }
+}
+
+void JackInChip::drop_active_client() {
+    switch (client_kind_) {
+    case ClientKind::LanTcp: lan_server_.drop_client(); break;
+    case ClientKind::WebHud: web_hud_.drop_client(); break;
+    case ClientKind::UsbTcp:
+    case ClientKind::None: server_.drop_client(); break;
+    }
+}
+
 bool JackInChip::send(const std::string& json, bool droppable) {
     if (capture_sent) {
         sent.push_back(json);
         return true;
     }
-    return server_.send(json, droppable);
+    return send_active(json, droppable);
 }
 
 // Who runs the PET and what this PC may do with it (sent at link and on every change).
@@ -685,6 +927,7 @@ void JackInChip::grant_key() {
     } else {
         pc_control_ = false;
         pc_terminal_ = false;
+        file_drop_.stop();
         inputs_.clear();
         opening_.clear();
         note("you took chip control back from the PC");
@@ -698,6 +941,7 @@ void JackInChip::grant_key() {
     // The one place [T] is advertised: right after Holden allowed this PC once.
     if (config_.jack_pc_ask && pc_control_ && !pc_terminal_ && !trusted_ && !state_dir().empty()) status_ = "PC allowed. [T] twice trusts it every time";
     send_pet();
+    if (pc_control_ && !file_drop_.running()) send_files_info();
     if (!pc_wants_chip_.empty() && (pc_wants_chip_ != "terminal" || pc_terminal_)) opening_.push_back(pc_wants_chip_);
     pc_wants_.clear();
     pc_wants_chip_.clear();
@@ -785,7 +1029,14 @@ std::string JackInChip::report_text(const std::string& why) const {
     if (scan_.have) {
         out += "Scan:    " + scan_summary(scan_);
         if (scan_.startup >= 0) out += " · startup items " + std::to_string(scan_.startup);
-        out += " · Defender " + scan_.defender + "\n";
+        out += " · Defender " + scan_.defender;
+        if (scan_.reboot_pending) out += " · reboot pending";
+        if (scan_.battery >= 0) out += " · battery " + std::to_string(scan_.battery) + "%";
+        if (scan_.temp_c >= 0) out += " · temp " + std::to_string(scan_.temp_c) + "C";
+        if (!scan_.net_dns.empty()) out += " · net " + scan_.net_dns;
+        if (scan_.recent_errors >= 0) out += " · errors(24h) " + std::to_string(scan_.recent_errors);
+        out += "\n";
+        if (!scan_.error_sample.empty()) out += "Error:   " + scan_.error_sample + "\n";
         if (!scan_.top.empty()) {
             out += "Top RAM:";
             for (const auto& hog : scan_.top) out += " " + hog.name + " " + std::to_string(hog.mb) + "MB";
@@ -940,9 +1191,9 @@ void JackInChip::run_suggestion() {
 
 void JackInChip::jack_out(const std::string& why) {
     send("{\"t\":\"jackout\",\"why\":\"" + json_escape(why) + "\"}");
-    server_.flush(300);  // the PC has to see this line before the socket closes
+    flush_active(300);  // the PC has to see this line before the socket closes
     end_session(why);
-    server_.drop_client();
+    drop_active_client();
     reset_session();
     note("jacked out");
     view_ = View::Waiting;
@@ -1018,6 +1269,14 @@ void JackInChip::handle_char(const std::string& utf8) {
         ask_alice();
     } else if (c == 'k') {
         grant_key();
+    } else if (c == 'p') {
+        const std::string& text = !clipboard_.empty() ? clipboard_ : (!suggestion_.empty() ? suggestion_ : alice_text_);
+        if (!text.empty()) {
+            send_clipboard(text);
+            status_ = "sent clipboard to PC";
+        } else {
+            status_ = "nothing to copy to PC yet";
+        }
     } else if (c == 'x') {
         jack_out("JACK OUT on the PET");
         return;
@@ -1045,24 +1304,65 @@ void JackInChip::tick(uint32_t elapsed_ms) {
         touch();
     }
     if (active_ || connected_) {
-        if (!server_.listening()) {
+        const bool need_lan = !config_.jack_lan_listen.empty() && !lan_server_.listening();
+        const bool need_web = config_.jack_web_hud && config_.jack_web_port >= 0 && !web_hud_.listening();
+        if (!server_.listening() || need_lan || need_web) {
             listen_retry_ms_ += elapsed_ms;
             if (listen_retry_ms_ >= 1000) {
                 listen_retry_ms_ = 0;
                 try_listen();
-                if (server_.listening()) touch();
+                if (server_.listening() || lan_server_.listening() || web_hud_.listening()) touch();
             }
         }
         check_cable(elapsed_ms);
         const auto polled = server_.poll();
-        if (polled.connected && !connected_) touch();
-        for (const auto& line : polled.lines) on_line(line);
-        if (polled.disconnected && connected_) {
+        if (polled.connected) {
+            if (client_kind_ == ClientKind::LanTcp && lan_server_.connected()) lan_server_.drop_client();
+            if (client_kind_ == ClientKind::WebHud && web_hud_.connected()) web_hud_.drop_client();
+            client_kind_ = ClientKind::UsbTcp;
+            if (!connected_) touch();
+        }
+        for (const auto& line : polled.lines) on_line(line, false);
+        if (polled.disconnected && connected_ && client_kind_ == ClientKind::UsbTcp) {
             note("the PC went away (unplugged or app closed)", LogLine::Kind::Fail);
             end_session("the PC went away");
             reset_session();
             view_ = view_ == View::Log ? View::Log : View::Waiting;
             touch();
+        }
+        if (lan_server_.listening()) {
+            const auto lan_polled = lan_server_.poll();
+            if (lan_polled.connected) {
+                if (client_kind_ == ClientKind::UsbTcp && server_.connected()) server_.drop_client();
+                if (client_kind_ == ClientKind::WebHud && web_hud_.connected()) web_hud_.drop_client();
+                client_kind_ = ClientKind::LanTcp;
+                if (!connected_) touch();
+            }
+            for (const auto& line : lan_polled.lines) on_line(line, true);
+            if (lan_polled.disconnected && connected_ && client_kind_ == ClientKind::LanTcp) {
+                note("wireless PC disconnected", LogLine::Kind::Fail);
+                end_session("wireless PC disconnected");
+                reset_session();
+                view_ = view_ == View::Log ? View::Log : View::Waiting;
+                touch();
+            }
+        }
+        if (web_hud_.listening()) {
+            const auto ws_polled = web_hud_.poll();
+            if (ws_polled.connected) {
+                if (client_kind_ == ClientKind::UsbTcp && server_.connected()) server_.drop_client();
+                if (client_kind_ == ClientKind::LanTcp && lan_server_.connected()) lan_server_.drop_client();
+                client_kind_ = ClientKind::WebHud;
+                if (!connected_) touch();
+            }
+            for (const auto& line : ws_polled.lines) on_line(line, false);
+            if (ws_polled.disconnected && connected_ && client_kind_ == ClientKind::WebHud) {
+                note("Web HUD closed", LogLine::Kind::Fail);
+                end_session("Web HUD closed");
+                reset_session();
+                view_ = view_ == View::Log ? View::Log : View::Waiting;
+                touch();
+            }
         }
     }
     std::vector<std::string> opens;
@@ -1136,13 +1436,22 @@ std::string JackInChip::scan_summary(const Scan& scan) {
 std::string JackInChip::alice_prompt(const std::string& host, const std::string& os, const Scan& scan,
                                      const std::string& last) {
     const std::string who = model::owner_or("Your operator");
+    const bool is_unix = is_unix_os(os);
     std::string p =
         "PET JACK IN. " + who + " plugged the PET into a PC; read-only scan below. Reply for a tiny screen: "
-        "1-2 short sentences on the worst problem, then optionally one line 'CMD: <one PowerShell command>' that "
-        "fixes it (" + who + " decides; it needs Full Access). No markdown. PC: " +
-        host + " (" + os + "). " + scan_summary(scan);
+        "1-2 short sentences on the worst problem, then optionally one line 'CMD: <one " +
+        std::string(is_unix ? "shell" : "PowerShell") + " command>' that fixes it (" + who +
+        " decides; it needs Full Access). No markdown. PC: " + host + " (" + os + "). " + scan_summary(scan);
     if (scan.startup >= 0) p += " · startup items " + std::to_string(scan.startup);
     p += " · Defender " + scan.defender + (scan.defender_since.empty() ? "" : " since " + scan.defender_since);
+    if (scan.reboot_pending) p += " · reboot pending";
+    if (scan.battery >= 0) p += " · battery " + std::to_string(scan.battery) + "%";
+    if (scan.temp_c >= 0) p += " · temp " + std::to_string(scan.temp_c) + "C";
+    if (!scan.net_dns.empty()) p += " · net " + scan.net_dns;
+    if (scan.recent_errors > 0) {
+        p += " · errors(24h) " + std::to_string(scan.recent_errors);
+        if (!scan.error_sample.empty()) p += " (" + scan.error_sample + ")";
+    }
     if (!scan.top.empty()) {
         p += " · top RAM:";
         for (size_t i = 0; i < scan.top.size() && i < 4; ++i) {
@@ -1154,11 +1463,12 @@ std::string JackInChip::alice_prompt(const std::string& host, const std::string&
 }
 
 namespace {
-std::string mode_rule(const std::string& mode) {
-    // Kept short: the bridge takes 600 characters and the rest is the owner's message.
+std::string mode_rule(const std::string& mode, bool is_unix = false) {
+    // Kept short: the bridge may cap input chars and the rest is the owner's message.
     const std::string who = model::owner_or("the user");
     if (mode == "full") return "FULL: runs at once; destructive needs " + who + "'s OK";
     if (mode == "ask") return "ASK: " + who + " OKs each command";
+    if (is_unix) return "READ: only read-only commands run (ps, df, uname, ip, ifconfig...)";
     return "READ: only read-only commands run (Get-*, Test-*, ipconfig...)";
 }
 std::string upper(std::string v) {
@@ -1168,10 +1478,32 @@ std::string upper(std::string v) {
 }  // namespace
 
 std::string JackInChip::chat_prompt(const std::string& host, const std::string& mode, const std::string& text) {
-    return "[JACK IN on " + host + ", " + mode_rule(mode) +
+    return "[JACK IN on " + host + ", " + mode_rule(mode, false) +
            ". To run PowerShell there put ONE line 'CMD: <command>' first; its output comes back to you. "
            "No CMD when done. Brief, no markdown.] " +
            text;
+}
+
+std::string JackInChip::chat_prompt(const std::string& host, const std::string& os, bool admin, const std::string& mode,
+                                    const Scan& scan, const std::string& text, const std::string& context) {
+    const bool is_unix = is_unix_os(os);
+    std::string head = "[JACK IN on " + host;
+    if (!os.empty()) head += " (" + os + ")";
+    if (admin) head += ", admin";
+    head += ", " + mode_rule(mode, is_unix);
+    if (scan.have) {
+        const std::string summary = scan_summary(scan);
+        if (!summary.empty()) head += "; " + summary;
+        if (scan.reboot_pending) head += "; reboot pending";
+        if (scan.recent_errors > 0) head += "; " + std::to_string(scan.recent_errors) + " recent errors";
+    }
+    head += ". To run " + std::string(is_unix ? "sh/bash" : "PowerShell") +
+            " there put ONE line 'CMD: <command>' first; its output comes back to you. "
+            "No CMD when done. Brief, no markdown.] ";
+    if (!context.empty()) {
+        head += "[PC SNAP: " + context + "] ";
+    }
+    return head + text;
 }
 
 std::string JackInChip::output_prompt(const std::string& mode, const std::string& cmd, bool ok,
@@ -1241,6 +1573,86 @@ void JackInChip::send_chips() {
                 read_file_base64(art_dir_ / (std::string(info.id) + "-small.png")) + "\"}";
     }
     send("{\"t\":\"chips\",\"list\":[" + list + "]}");
+}
+
+void JackInChip::send_playbooks() {
+    std::string list;
+    for (const auto& pb : playbooks()) {
+        if (!list.empty()) list += ',';
+        list += "{\"id\":\"" + json_escape(pb.id) + "\",\"name\":\"" + json_escape(pb.name) +
+                "\",\"desc\":\"" + json_escape(pb.desc) + "\"}";
+    }
+    send("{\"t\":\"playbooks\",\"list\":[" + list + "]}");
+}
+
+void JackInChip::run_playbook(const std::string& playbook_id) {
+    if (!pc_control_) {
+        if (pc_wants_.empty()) {
+            pc_wants_ = "control";
+            pc_wants_chip_.clear();
+            attention_ = true;
+            note("PC wants to run a playbook: waiting for [K] here", LogLine::Kind::Fail);
+        }
+        status_ = "PC wants to run a playbook: [K] allows it";
+        send("{\"t\":\"alice\",\"ok\":false,\"text\":\"Press [K] on the PET to allow playbooks.\",\"heard\":\"\",\"cmd\":\"\"}");
+        return;
+    }
+    if (chat_waiting_) {
+        send(R"({"t":"alice","ok":false,"text":"Still answering the last one...","heard":"","cmd":""})");
+        return;
+    }
+    const Playbook* pb = find_playbook(playbook_id);
+    if (!pb) {
+        note("unknown playbook: " + playbook_id, LogLine::Kind::Fail);
+        return;
+    }
+    const char* cmd = is_unix_os(os_) ? pb->unix_cmd : pb->win_cmd;
+    note(std::string("playbook: ") + pb->name);
+    agent_running_ = true;
+    agent_steps_ = 0;
+    agent_id_ = 0;
+    agent_limit_ = agent_cap(mode_);
+    agent_held_.clear();
+    active_playbook_ = pb->name;
+    send("{\"t\":\"alice\",\"ok\":true,\"text\":\"Running playbook " + json_escape(pb->name) +
+         "...\",\"heard\":\"\",\"cmd\":\"" + json_escape(cmd) + "\",\"step\":1}");
+    agent_run(cmd);
+}
+
+void JackInChip::send_clipboard(const std::string& text) {
+    if (!connected_ || text.empty()) return;
+    clipboard_ = text.size() > kMaxClipboardBytes ? text.substr(0, kMaxClipboardBytes) : text;
+    send("{\"t\":\"clip\",\"text\":\"" + json_escape(clipboard_) + "\"}");
+    note("sent clipboard to PC (" + std::to_string(clipboard_.size()) + " B)");
+}
+
+void JackInChip::ensure_file_drop() {
+    if (file_drop_.running() || config_.jack_file_port <= 0) return;
+    const std::string sdir = state_dir();
+    if (sdir.empty()) return;
+    std::map<std::string, platform::jack::FileDropServer::Bucket> buckets;
+    buckets["drop"] = {std::filesystem::path(sdir) / "jack-drop", true};
+    if (!config_.retro_dir.empty()) {
+        buckets["roms"] = {platform::proc::expand_home(config_.retro_dir), true};
+    }
+    buckets["reports"] = {std::filesystem::path(sdir) / "jack-reports", false};
+    buckets["snaps"] = {std::filesystem::path(sdir) / "jack-snaps", false};
+    if (!config_.lan_report_dir.empty()) {
+        buckets["lan-reports"] = {platform::proc::expand_home(config_.lan_report_dir), false};
+    }
+    const std::string listen = active_listen_address();
+    const std::string err = file_drop_.start(listen, config_.jack_file_port, std::move(buckets));
+    if (!err.empty()) {
+        LOG_WARN("file drop server not started on {}:{}: {}", listen, config_.jack_file_port, err);
+    }
+}
+
+void JackInChip::send_files_info() {
+    ensure_file_drop();
+    if (!file_drop_.running()) return;
+    const std::string url = "http://" + active_listen_address() + ":" + std::to_string(file_drop_.port());
+    send("{\"t\":\"files\",\"url\":\"" + json_escape(url) + "\",\"token\":\"" + json_escape(file_drop_.token()) +
+         "\",\"buckets\":[\"drop\",\"roms\",\"reports\",\"snaps\",\"lan-reports\"]}");
 }
 
 bool JackInChip::take_open(std::string& chip_id) {

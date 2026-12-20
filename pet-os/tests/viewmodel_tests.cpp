@@ -21,8 +21,10 @@
 #include "viewmodel/chips/jellyfin_chip.h"
 #include "viewmodel/chips/lan_tech_chip.h"
 #include "viewmodel/chips/jack_in_chip.h"
+#include "platform/file_drop.h"
 #include "platform/jack_link.h"
 #include "platform/media_relay.h"
+#include "platform/web_hud.h"
 #include "platform/net.h"
 #include "platform/device_status.h"
 #include "viewmodel/chips/remote_chip.h"
@@ -2189,6 +2191,473 @@ void test_media_relay_websocket() {
     CHECK(seen_payload == "PING_WS_FRAME");
 }
 
+void test_jack_milestone_a() {
+    using viewmodel::chips::JackInChip;
+    CHECK(JackInChip::is_unix_os("macos"));
+    CHECK(JackInChip::is_unix_os("Linux 6.8"));
+    CHECK(!JackInChip::is_unix_os("Windows 11 Pro"));
+    CHECK(!JackInChip::playbooks().empty());
+    CHECK(JackInChip::find_playbook("net-triage") != nullptr);
+    CHECK(JackInChip::find_playbook("nope") == nullptr);
+
+    JackInChip::Scan scan;
+    scan.have = true;
+    scan.cpu = 42;
+    scan.ram = 77;
+    scan.disk = "/";
+    scan.disk_free = 15;
+    scan.reboot_pending = true;
+    scan.battery = 68;
+    scan.temp_c = 71;
+    scan.net_dns = "ok (1.1.1.1)";
+    scan.recent_errors = 3;
+    scan.error_sample = "kernel: wifi drop";
+
+    const std::string unix_prompt = JackInChip::chat_prompt("mbp", "macos", false, "read", scan, "why slow?", "Window: Terminal");
+    CHECK(unix_prompt.find("sh/bash") != std::string::npos);
+    CHECK(unix_prompt.find("PowerShell") == std::string::npos);
+    CHECK(unix_prompt.find("CPU 42%") != std::string::npos);
+    CHECK(unix_prompt.find("reboot pending") != std::string::npos);
+    CHECK(unix_prompt.find("[PC SNAP: Window: Terminal]") != std::string::npos);
+
+    const std::string win_prompt = JackInChip::chat_prompt("DESKTOP", "Windows 11", true, "full", scan, "fix dns");
+    CHECK(win_prompt.find("PowerShell") != std::string::npos);
+    CHECK(win_prompt.find("admin") != std::string::npos);
+
+    const std::string diag = JackInChip::alice_prompt("mbp", "linux", scan);
+    CHECK(diag.find("one shell command") != std::string::npos);
+    CHECK(diag.find("battery 68%") != std::string::npos);
+    CHECK(diag.find("temp 71C") != std::string::npos);
+    CHECK(diag.find("errors(24h) 3") != std::string::npos);
+
+    model::PetConfig config;
+    config.jack_gadget_up.clear();
+    config.jack_gadget_down.clear();
+    config.jack_pc_ask = false;
+    JackInChip jack(config);
+    jack.capture_sent = true;
+    jack.on_line(R"({"t":"hello","host":"WORKSTATION","os":"linux","user":"holden","mode":"read"})");
+    bool saw_playbooks = false;
+    for (const auto& s : jack.sent) {
+        if (s.find(R"("t":"playbooks")") != std::string::npos && s.find("net-triage") != std::string::npos) saw_playbooks = true;
+    }
+    CHECK(saw_playbooks);
+    jack.sent.clear();
+
+    jack.on_line(R"json({"t":"scan","cpu":55,"ram":80,"disk":"/","disk_free":12,"startup":5,"defender":"?","reboot_pending":true,"battery":84,"temp_c":64,"net_dns":"ok (1.1.1.1)","errors":2,"error_sample":"systemd: failed unit"})json");
+    CHECK(jack.scan().reboot_pending);
+    CHECK(jack.scan().battery == 84);
+    CHECK(jack.scan().temp_c == 64);
+    CHECK(jack.scan().net_dns == "ok (1.1.1.1)");
+    CHECK(jack.scan().recent_errors == 2);
+    const std::string rep = jack.report_text("test");
+    CHECK(rep.find("reboot pending") != std::string::npos);
+    CHECK(rep.find("battery 84%") != std::string::npos);
+    CHECK(rep.find("errors(24h) 2") != std::string::npos);
+
+    // Playbook dispatch selects Unix command on Linux and runs via agent loop.
+    jack.on_line(R"({"t":"playbook","id":"net-triage"})");
+    bool saw_run = false;
+    for (const auto& s : jack.sent) {
+        if (s.find(R"("t":"run")") != std::string::npos && s.find("resolv.conf") != std::string::npos) saw_run = true;
+    }
+    CHECK(saw_run);
+    CHECK(jack.agent_running());
+
+    // Streaming run_out appends progress to the PET log.
+    const size_t before_log = jack.log().size();
+    jack.on_line(R"({"t":"run_out","id":1,"chunk":"checking dns..."})");
+    CHECK(jack.log().size() == before_log + 1);
+    CHECK(jack.log().back().text.find("checking dns...") != std::string::npos);
+
+    // Snap attaches context to log.
+    jack.on_line(R"({"t":"snap","title":"Firefox - Error","text":"SSL_ERROR_BAD_CERT"})");
+    CHECK(jack.log().back().text.find("Firefox - Error") != std::string::npos);
+}
+
+void test_file_drop_and_clipboard() {
+    using platform::jack::FileDropServer;
+    CHECK(FileDropServer::is_safe_bucket("drop"));
+    CHECK(FileDropServer::is_safe_bucket("lan-reports"));
+    CHECK(!FileDropServer::is_safe_bucket("../etc"));
+    CHECK(!FileDropServer::is_safe_bucket("DROP"));
+    CHECK(FileDropServer::is_safe_filename("pokemon.gba"));
+    CHECK(!FileDropServer::is_safe_filename("../secret"));
+    CHECK(!FileDropServer::is_safe_filename(".hidden"));
+    CHECK(!FileDropServer::is_safe_filename("a/b.txt"));
+    CHECK(!FileDropServer::is_safe_filename("a\\b.txt"));
+
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "pet-os-test-filedrop";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp / "drop", ec);
+    std::filesystem::create_directories(tmp / "reports", ec);
+
+    FileDropServer srv;
+    std::map<std::string, FileDropServer::Bucket> buckets;
+    buckets["drop"] = {tmp / "drop", true};
+    buckets["reports"] = {tmp / "reports", false};
+    const std::string err = srv.start("127.0.0.1", 0, std::move(buckets));
+    CHECK(err.empty() && srv.running() && srv.port() > 0 && srv.token().size() == 32);
+
+    const std::string base = "http://127.0.0.1:" + std::to_string(srv.port());
+    const std::vector<std::string> auth{"X-Pet-Token: " + srv.token()};
+
+    // Unauthenticated request is rejected.
+    const auto unauth = platform::net::http_get(base + "/api/files?bucket=drop", {}, 3000);
+    CHECK(unauth.ok && unauth.status == 401);
+
+    // Upload a file to writable bucket.
+    const auto up = platform::net::http_request("PUT", base + "/api/files/drop/hello.txt", "PET-OS FILE DROP", auth, 3000);
+    CHECK(up.ok && up.status == 200);
+
+    // List bucket shows hello.txt.
+    const auto ls = platform::net::http_get(base + "/api/files?bucket=drop", auth, 3000);
+    CHECK(ls.ok && ls.status == 200 && ls.body.find("hello.txt") != std::string::npos);
+
+    // Download returns exact bytes.
+    const auto dl = platform::net::http_get(base + "/api/files/drop/hello.txt", auth, 3000);
+    CHECK(dl.ok && dl.status == 200 && dl.body == "PET-OS FILE DROP");
+
+    // Read-only bucket refuses uploads.
+    const auto ro = platform::net::http_request("PUT", base + "/api/files/reports/nope.txt", "x", auth, 3000);
+    CHECK(ro.ok && ro.status == 403);
+
+    // Delete removes the file.
+    const auto del = platform::net::http_request("DELETE", base + "/api/files/drop/hello.txt", "", auth, 3000);
+    CHECK(del.ok && del.status == 200);
+    CHECK(!std::filesystem::exists(tmp / "drop" / "hello.txt"));
+    srv.stop();
+
+    // Clipboard sync + FileDrop auto-start in JackInChip.
+    using viewmodel::chips::JackInChip;
+    model::PetConfig config;
+    config.jack_gadget_up.clear();
+    config.jack_gadget_down.clear();
+    config.jack_listen = "127.0.0.1";
+    config.jack_file_port = 0;  // disabled in unit test unless set
+    config.jack_pc_ask = false;
+    JackInChip jack(config);
+    jack.capture_sent = true;
+    jack.on_line(R"({"t":"hello","host":"CLIP-PC","os":"Win 11","user":"u","mode":"read"})");
+    jack.sent.clear();
+    jack.on_line(R"({"t":"clip","text":"hello from pc"})");
+    CHECK(jack.clipboard() == "hello from pc");
+    jack.handle_char("p");
+    CHECK(!jack.sent.empty() && jack.sent.back() == R"({"t":"clip","text":"hello from pc"})");
+    std::filesystem::remove_all(tmp, ec);
+}
+
+void test_jack_milestone_c() {
+    using viewmodel::chips::JackInChip;
+    using viewmodel::chips::LanTechChip;
+    using viewmodel::chips::TerminalChip;
+
+    // 1. SSH ProxyCommand generation when Share PC Internet is active.
+    std::string ph;
+    int pp = 0;
+    CHECK(platform::jack::parse_proxy_host_port("http://127.0.0.1:3128", ph, pp) && ph == "127.0.0.1" && pp == 3128);
+    CHECK(!platform::jack::parse_proxy_host_port("http://127.0.0.1", ph, pp));
+
+    model::PetConfig tcfg;
+    TerminalChip::Host host;
+    host.label = "pi";
+    host.target = "pi@example.com";
+    host.ssh_port = 2222;
+    const auto direct = TerminalChip::build_ssh_argv(tcfg, host, "", "/usr/bin/pet-os");
+    bool has_proxy_direct = false;
+    for (const auto& a : direct) {
+        if (a.find("ProxyCommand=") != std::string::npos) has_proxy_direct = true;
+    }
+    CHECK(!has_proxy_direct);
+
+    const auto proxied = TerminalChip::build_ssh_argv(tcfg, host, "http://127.0.0.1:3128", "/usr/bin/pet-os");
+    bool has_proxy_cmd = false;
+    for (const auto& a : proxied) {
+        if (a.find("ProxyCommand='/usr/bin/pet-os' --proxy-connect 127.0.0.1:3128 %h %p") != std::string::npos) {
+            has_proxy_cmd = true;
+        }
+    }
+    CHECK(has_proxy_cmd);
+
+    // 2. Wireless/LAN Jack In strictly requires a [T] trusted PC token.
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "pet-os-test-wlan";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    model::PetConfig jcfg;
+    jcfg.jack_gadget_up.clear();
+    jcfg.jack_gadget_down.clear();
+    jcfg.jack_state_dir = dir.string();
+    jcfg.jack_file_port = 0;
+    jcfg.jack_pc_ask = false;
+    JackInChip jack(jcfg);
+    jack.capture_sent = true;
+
+    // Untrusted wireless hello must be rejected with jackout and not stay connected.
+    jack.on_line(R"({"t":"hello","host":"STRANGER","os":"linux","user":"x","trust":""})", true);
+    CHECK(!jack.connected());
+    CHECK(!jack.sent.empty() && jack.sent.back().find(R"("t":"jackout")") != std::string::npos);
+
+    // Save a trusted token and connect wirelessly with it -> accepted!
+    const std::string tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    CHECK(viewmodel::chips::jack_store::save_trusted(dir.string(), {{tok, "MY-MAC", "2026-12-19"}}));
+    jack.sent.clear();
+    jack.on_line(std::string(R"({"t":"hello","host":"MY-MAC","os":"macos","user":"h","trust":")") + tok + R"("})", true);
+    CHECK(jack.connected() && jack.trusted() && jack.lan_client());
+
+    // 3. Reverse LAN Tech: [P] asks the linked PC for lan_scan, lan_info populates LanTechChip.
+    LanTechChip lan(jcfg);
+    jack.sent.clear();
+    lan.handle_char("p");
+    CHECK(!jack.sent.empty() && jack.sent.back() == R"({"t":"lan_scan"})");
+    jack.on_line(R"({"t":"lan_info","iface":"en0","ip":"192.168.50.12","gateway":"192.168.50.1","dns":"1.1.1.1","devices":[{"ip":"192.168.50.1","mac":"aa:bb:cc:dd:ee:01","name":"router"}]})");
+    lan.tick(16);
+    CHECK(!lan.running() && lan.verdict_ok());
+    CHECK(lan.interface_name() == "PC:en0");
+    CHECK(lan.device_count() == 1);
+    std::filesystem::remove_all(dir, ec);
+}
+
+void test_web_hud() {
+    // 1. RFC 6455 Section 4.2.2 test vector for Sec-WebSocket-Accept.
+    CHECK(platform::jack::WebHudServer::websocket_accept("dGhlIHNhbXBsZSBub25jZQ==") ==
+          "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+
+    auto connect_loopback = [](int port) -> int {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return -1;
+        timeval tv{2, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(fd);
+            return -1;
+        }
+        return fd;
+    };
+    auto make_masked_text = [](const std::string& payload) -> std::string {
+        std::string f;
+        f.push_back(static_cast<char>(0x81));  // FIN + text
+        const uint8_t mask[4] = {0x37, 0xfa, 0x21, 0x3d};
+        if (payload.size() <= 125) {
+            f.push_back(static_cast<char>(0x80u | payload.size()));
+        } else {
+            f.push_back(static_cast<char>(0x80u | 126u));
+            f.push_back(static_cast<char>((payload.size() >> 8) & 0xff));
+            f.push_back(static_cast<char>(payload.size() & 0xff));
+        }
+        f.append(reinterpret_cast<const char*>(mask), 4);
+        for (size_t i = 0; i < payload.size(); ++i) {
+            f.push_back(static_cast<char>(static_cast<uint8_t>(payload[i]) ^ mask[i & 3]));
+        }
+        return f;
+    };
+    auto decode_unmasked_frames = [](const std::string& buf) -> std::vector<std::string> {
+        std::vector<std::string> frames;
+        size_t pos = 0;
+        while (pos + 2 <= buf.size()) {
+            const uint8_t b0 = static_cast<uint8_t>(buf[pos]);
+            const uint8_t b1 = static_cast<uint8_t>(buf[pos + 1]);
+            size_t hdr = 2;
+            uint64_t len = b1 & 0x7fu;
+            if (len == 126) {
+                if (pos + 4 > buf.size()) break;
+                len = (static_cast<uint64_t>(static_cast<uint8_t>(buf[pos + 2])) << 8) |
+                      static_cast<uint64_t>(static_cast<uint8_t>(buf[pos + 3]));
+                hdr = 4;
+            } else if (len == 127) {
+                if (pos + 10 > buf.size()) break;
+                len = 0;
+                for (int i = 0; i < 8; ++i) len = (len << 8) | static_cast<uint8_t>(buf[pos + 2 + i]);
+                hdr = 10;
+            }
+            if (pos + hdr + len > buf.size()) break;
+            if ((b0 & 0x0fu) == 0x1u) {
+                frames.push_back(buf.substr(pos + hdr, static_cast<size_t>(len)));
+            }
+            pos += hdr + static_cast<size_t>(len);
+        }
+        return frames;
+    };
+
+    // 2. Standalone WebHudServer HTTP + WebSocket tests.
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "pet-os-webhud-test";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+    const std::filesystem::path html_file = tmp / "index.html";
+    {
+        std::ofstream out(html_file);
+        out << "<!doctype html><title>PET HUD TEST</title><h1>OK</h1>";
+    }
+    platform::jack::WebHudServer srv;
+    srv.set_html_path(html_file);
+    CHECK(srv.listen("127.0.0.1", 0).empty());
+    CHECK(srv.listening() && srv.port() > 0);
+
+    // GET / returns 200 OK + HTML body.
+    {
+        const int fd = connect_loopback(srv.port());
+        CHECK(fd >= 0);
+        const std::string req = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        (void)::send(fd, req.data(), req.size(), 0);
+        std::string resp;
+        char buf[1024];
+        for (int i = 0; i < 40; ++i) {
+            (void)srv.poll();
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+            if (n > 0) resp.append(buf, static_cast<size_t>(n));
+            else if (n == 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        ::close(fd);
+        CHECK(resp.find("200 OK") != std::string::npos);
+        CHECK(resp.find("PET HUD TEST") != std::string::npos);
+    }
+
+    // GET /missing returns 404.
+    {
+        const int fd = connect_loopback(srv.port());
+        CHECK(fd >= 0);
+        const std::string req = "GET /missing HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        (void)::send(fd, req.data(), req.size(), 0);
+        std::string resp;
+        char buf[1024];
+        for (int i = 0; i < 40; ++i) {
+            (void)srv.poll();
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+            if (n > 0) resp.append(buf, static_cast<size_t>(n));
+            else if (n == 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        ::close(fd);
+        CHECK(resp.find("404 Not Found") != std::string::npos);
+    }
+
+    // WebSocket upgrade + masked client frame + unmasked server reply.
+    {
+        const int fd = connect_loopback(srv.port());
+        CHECK(fd >= 0);
+        const std::string upgrade =
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        (void)::send(fd, upgrade.data(), upgrade.size(), 0);
+        std::string hs;
+        char buf[1024];
+        bool saw_conn = false;
+        for (int i = 0; i < 40; ++i) {
+            const auto p = srv.poll();
+            if (p.connected) saw_conn = true;
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+            if (n > 0) hs.append(buf, static_cast<size_t>(n));
+            if (saw_conn && hs.find("\r\n\r\n") != std::string::npos) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(saw_conn && srv.connected());
+        CHECK(hs.find("101 Switching Protocols") != std::string::npos);
+        CHECK(hs.find("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != std::string::npos);
+
+        const std::string frame = make_masked_text(R"json({"t":"ping","n":42})json");
+        (void)::send(fd, frame.data(), frame.size(), 0);
+        std::vector<std::string> got;
+        for (int i = 0; i < 40 && got.empty(); ++i) {
+            const auto p = srv.poll();
+            got.insert(got.end(), p.lines.begin(), p.lines.end());
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(got.size() == 1 && got[0] == R"json({"t":"ping","n":42})json");
+
+        CHECK(srv.send(R"json({"t":"pong","ok":true})json"));
+        std::string rx;
+        for (int i = 0; i < 40 && decode_unmasked_frames(rx).empty(); ++i) {
+            (void)srv.poll();
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+            if (n > 0) rx.append(buf, static_cast<size_t>(n));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        const auto sframes = decode_unmasked_frames(rx);
+        CHECK(sframes.size() == 1 && sframes[0] == R"json({"t":"pong","ok":true})json");
+        ::close(fd);
+    }
+    srv.close();
+
+    // 3. End-to-end JackInChip Web HUD session.
+    model::PetConfig cfg;
+    cfg.jack_listen = "127.0.0.1";
+    cfg.jack_port = 0;
+    cfg.jack_web_hud = true;
+    cfg.jack_web_port = 0;
+    cfg.jack_file_port = 0;  // skip FileDrop in this test
+    cfg.jack_state_dir = tmp.string();
+    cfg.jack_reports = false;
+    cfg.jack_gadget_up.clear();
+    cfg.jack_gadget_down.clear();
+
+    viewmodel::chips::JackInChip jack(cfg);
+    jack.set_web_hud_html(html_file);
+    jack.enter();
+    CHECK(jack.web_hud_listening() && jack.web_hud_port() > 0);
+
+    const int fd = connect_loopback(jack.web_hud_port());
+    CHECK(fd >= 0);
+    const std::string upg =
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    (void)::send(fd, upg.data(), upg.size(), 0);
+    std::string raw;
+    char buf[4096];
+    for (int i = 0; i < 40 && raw.find("\r\n\r\n") == std::string::npos; ++i) {
+        jack.tick(16);
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (n > 0) raw.append(buf, static_cast<size_t>(n));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(raw.find("101 Switching Protocols") != std::string::npos);
+    const size_t body_off = raw.find("\r\n\r\n") + 4;
+    std::string ws_rx = raw.substr(body_off);
+
+    const std::string hello = make_masked_text(
+        R"json({"t":"hello","host":"LOCKED-PC","os":"Web Browser","user":"web","admin":false,"full":false,"input":true,"mode":"read","app":"web-hud-1.0"})json");
+    (void)::send(fd, hello.data(), hello.size(), 0);
+    for (int i = 0; i < 60 && decode_unmasked_frames(ws_rx).size() < 4; ++i) {
+        jack.tick(16);
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (n > 0) ws_rx.append(buf, static_cast<size_t>(n));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(jack.connected() && jack.web_hud_client());
+    CHECK(jack.host() == "LOCKED-PC");
+    const auto frames = decode_unmasked_frames(ws_rx);
+    CHECK(frames.size() >= 4);
+    CHECK(!frames.empty() && frames[0].find(R"json("t":"pet")json") != std::string::npos);
+
+    // Clipboard sync over WebSocket.
+    const std::string clip = make_masked_text(R"json({"t":"clip","text":"hello from locked browser"})json");
+    (void)::send(fd, clip.data(), clip.size(), 0);
+    for (int i = 0; i < 30 && jack.clipboard().empty(); ++i) {
+        jack.tick(16);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(jack.clipboard() == "hello from locked browser");
+
+    // Closing the WebSocket cleanly returns JackInChip to Waiting.
+    ::close(fd);
+    for (int i = 0; i < 40 && jack.connected(); ++i) {
+        jack.tick(16);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(!jack.connected() && jack.view() == viewmodel::chips::JackInChip::View::Waiting);
+
+    jack.leave();
+    CHECK(!jack.web_hud_listening());
+    std::filesystem::remove_all(tmp);
+}
+
 int main() {
     // Nothing here may write to the real home folder (Jack In reports, trusted PCs).
     const std::filesystem::path home = std::filesystem::temp_directory_path() / "pet-os-tests-home";
@@ -2247,6 +2716,10 @@ int main() {
         {"media_relay_websocket", test_media_relay_websocket},
         {"http_status_line", test_http_status_line},
         {"audit_regressions", test_audit_regressions},
+        {"jack_milestone_a", test_jack_milestone_a},
+        {"file_drop_and_clipboard", test_file_drop_and_clipboard},
+        {"jack_milestone_c", test_jack_milestone_c},
+        {"web_hud", test_web_hud},
     };
     for (const auto& [name, fn] : tests) {
         const int before = g_failures;

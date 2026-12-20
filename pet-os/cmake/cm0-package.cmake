@@ -89,6 +89,7 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/jackin/unix/README.txt"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/pet-os/jackin/unix"
 )
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/jackin/windows"
+    "${CMAKE_CURRENT_SOURCE_DIR}/jackin/web"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/pet-os/jackin"
 )
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/jackin/PROTOCOL.md"

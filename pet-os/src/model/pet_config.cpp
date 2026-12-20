@@ -252,6 +252,17 @@ void parse_pet_config_into(const std::string& text,
             }
             else if (key == "state_dir" && !value.empty()) config.jack_state_dir = value;
             else if (key == "reports") config.jack_reports = parse_bool(value, config.jack_reports);
+            else if (key == "file_port") {
+                const int p = to_int(value, -1);
+                if (p == 0 || (p >= 1 && p <= 65535)) config.jack_file_port = p;
+                else if (warnings) warnings->push_back("bad jackin file_port line " + std::to_string(line_number) + ": " + value);
+            } else if (key == "web_hud") config.jack_web_hud = parse_bool(value, config.jack_web_hud);
+            else if (key == "web_port") {
+                const int p = to_int(value, -1);
+                if (p == 0 || (p >= 1 && p <= 65535)) config.jack_web_port = p;
+                else if (warnings) warnings->push_back("bad jackin web_port line " + std::to_string(line_number) + ": " + value);
+            } else if (key == "lan_listen") config.jack_lan_listen = value;
+            else if (key == "lan_port") set_port(config.jack_lan_port, 65535);
             else if (key == "ask_on_pet") config.jack_pc_ask = parse_bool(value, config.jack_pc_ask);
             else if (key == "pc_control") {}  // rev27/rev28 key: [K] is no longer asked for unless ask_on_pet=on
         }

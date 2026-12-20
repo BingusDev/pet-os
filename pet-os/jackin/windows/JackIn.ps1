@@ -690,6 +690,10 @@ $S = [ordered]@{
     PetControl = $false   # the PET lets this PC open and drive chips ([K] there)
     PetTerminal = $false  # ... and open Terminal
     PetTrusted = $false   # the PET knows this PC's trust token ([T] twice there)
+    Playbooks  = @()      # diagnostic playbooks offered by the PET: {id, name, desc}
+    WorkRs     = $null    # persistent Ask/Full runspace so cd & variables survive across steps
+    FileUrl    = ''       # FileDropServer base URL from PET
+    FileToken  = ''       # FileDropServer session bearer token
 }
 # Video (Jellyfin) or game (Retro) from the PET playing in this window.
 $Play = [ordered]@{
@@ -1122,6 +1126,11 @@ $logBox.SelectionRightIndent = 8
 $chatFrame.Controls.Add($logBox)
 $btnShowLog = New-Button 'LOG' 992 500 90 26 $cIdle $cIdleInk (Pix 7)
 $btnLog = New-Button 'SAVE LOG' 860 500 126 26 $cIdle $cIdleInk (Pix 7)
+$btnPlaybooks = New-Button 'PLAYBOOKS' 408 500 132 26 (RGB 0x20 0x60 0xb0) (RGB 0xff 0xff 0xff) (Pix 7)
+$btnSnap = New-Button 'SNAP' 548 500 84 26 (RGB 0x70 0x40 0xb0) (RGB 0xff 0xff 0xff) (Pix 7)
+$btnFiles = New-Button 'FILES' 640 500 96 26 (RGB 0x20 0x80 0x70) (RGB 0xff 0xff 0xff) (Pix 7)
+$btnClip = New-Button 'CLIP' 744 500 88 26 (RGB 0x40 0x70 0xa0) (RGB 0xff 0xff 0xff) (Pix 7)
+$playbookMenu = New-Object System.Windows.Forms.ContextMenuStrip
 
 # CHIP state
 $btnHome = New-Button '< HOME' 444 84 96 28 (RGB 0x58 0x78 0xa0) (RGB 0xff 0xff 0xff) (Pix 7)
@@ -1214,10 +1223,14 @@ $tips.SetToolTip($btnStopVideo, 'Stop playback')
 $tips.SetToolTip($btnVoice, 'Alice is muted (click to hear answers)')
 $tips.SetToolTip($btnMic, 'Hold to talk (or hold F9)')
 $tips.SetToolTip($btnHome, 'Back to HOME (Esc; Shift+Esc while typing into the PET screen)')
+$tips.SetToolTip($btnPlaybooks, 'Run a read-only diagnostic Battle-Chip Playbook')
+$tips.SetToolTip($btnSnap, 'Snap screen & active window context for your Navi')
+$tips.SetToolTip($btnFiles, 'Send/receive files over the USB link (drop, ROMs, reports)')
+$tips.SetToolTip($btnClip, 'Send PC clipboard text to the PET')
 $tips.SetToolTip($chatBox, 'Send mail to Alice (Enter)')
 [JackInFrame]::Cue($chatBox.Handle, 'Send mail...')
 
-$HomeCtl = @($hintLabel, $portrait, $aliceName, $aliceStatus, $chatFrame, $chatLog, $statusHdr, $logBox, $btnLog, $btnShowLog, $btnVoice) + @($Stats.Values | ForEach-Object { $_.Box })
+$HomeCtl = @($hintLabel, $portrait, $aliceName, $aliceStatus, $chatFrame, $chatLog, $statusHdr, $logBox, $btnLog, $btnShowLog, $btnPlaybooks, $btnSnap, $btnFiles, $btnClip, $btnVoice) + @($Stats.Values | ForEach-Object { $_.Box })
 $ChipCtl = @($btnHome, $viewKey, $viewMode, $viewPet, $mirror, $miniFace, $aliceWho, $aliceLine)
 
 # Input in the mirror without access: say so instead of ignoring it.
@@ -1899,7 +1912,30 @@ function Invoke-Scan {
         @{ Text = 'Get-Process | sort WS -desc | select -f 5'; Do = {
             $scan.top = @(Get-Process | Group-Object ProcessName | ForEach-Object {
                     [ordered]@{ name = $_.Name; mb = [int](($_.Group | Measure-Object WorkingSet64 -Sum).Sum / 1MB) }
-                } | Sort-Object { $_.mb } -Descending | Select-Object -First 5) } }
+                } | Sort-Object { $_.mb } -Descending | Select-Object -First 5) } },
+        @{ Text = 'Check reboot, battery, DNS & recent errors'; Do = {
+            $reboot = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
+                      (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
+            $scan.reboot_pending = [bool]$reboot
+            try {
+                $bat = @(Get-CimInstance Win32_Battery -ErrorAction Stop)
+                if ($bat.Count -gt 0 -and $null -ne $bat[0].EstimatedChargeRemaining) { $scan.battery = [int]$bat[0].EstimatedChargeRemaining }
+            } catch { }
+            try {
+                $dns = @(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction Stop | Where-Object { $_.ServerAddresses.Count -gt 0 } | Select-Object -First 1)
+                if ($dns.Count -gt 0) { $scan.net_dns = 'ok (' + ($dns[0].ServerAddresses[0]) + ')' }
+            } catch { }
+            try {
+                $since = (Get-Date).AddHours(-24)
+                $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System', 'Application'; Level = 1, 2; StartTime = $since } -MaxEvents 20 -ErrorAction Stop)
+                $scan.errors = $ev.Count
+                if ($ev.Count -gt 0) {
+                    $first = ($ev[0].ProviderName + ': ' + (($ev[0].Message -replace '\s+', ' ').Trim()))
+                    if ($first.Length -gt 120) { $first = $first.Substring(0, 120) }
+                    $scan.error_sample = $first
+                }
+            } catch { }
+        } }
     )
     foreach ($step in $steps) {
         $ok = $true
@@ -2042,8 +2078,14 @@ $ReadMethods = @('tostring', 'trim', 'trimend', 'trimstart', 'split', 'tolower',
 # Types a READ command may name. Anything else ([IO.File], [IO.StreamWriter]'path', [scriptblock], [wmi]...) is refused.
 $ReadTypes = @('string', 'char', 'int', 'int16', 'int32', 'int64', 'long', 'uint16', 'uint32', 'uint64', 'double', 'single', 'float', 'decimal',
     'bool', 'boolean', 'byte', 'datetime', 'timespan', 'version', 'guid', 'array', 'object', 'hashtable', 'pscustomobject', 'ordered', 'void')
+# Sensitive credential/secret locations refused in READ mode even for Get-Content/Get-ChildItem.
+$ReadSecretPatterns = '(^|[\\/.\s''":])(\.ssh|id_rsa|id_ed25519|id_ecdsa|known_hosts|authorized_keys|\.aws|\.kube|\.gnupg|\.netrc|\.git-credentials|\.npmrc|\.pypirc|jackin-trust\.dat|user data[\\/]default|firefox[\\/]profiles|login data|web data|cookies(\.sqlite)?|ntds\.dit|windows[\\/]system32[\\/]config[\\/](sam|security|system)|microsoft[\\/](credentials|vault|protect))($|[\\/\s''":.])|\.(kdbx|pfx|p12|pem|key|ppk|ovpn)($|[\s''"])'
+function Test-SecretPath([string]$cmd) {
+    return [bool]($cmd -imatch $ReadSecretPatterns)
+}
 # ([math] is not on the list: the constrained READ session refuses [math]::Round(...) anyway. Use [int](...) or '{0:N1}' -f ...)
 function Test-ReadOnly([string]$cmd) {
+    if (Test-SecretPath $cmd) { return $false }
     $ast = Get-CmdAst $cmd
     if ($null -eq $ast) { return $false }
     if (@($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FileRedirectionAst] }, $true)).Count -gt 0) { return $false }
@@ -2282,6 +2324,7 @@ function Start-PetCommand($id, [string]$cmd, [bool]$agent = $false) {
     Add-Log "$(if ($agent) { $S.Navi } else { 'PET' }) > $cmd   ($mode)"
     $ps = [PowerShell]::Create()
     $rs = $null
+    $sharedRs = $false
     if ($mode -eq 'Read') {
         # Second lock behind Test-ReadOnly: a session that can't call .NET on files or processes.
         try {
@@ -2293,6 +2336,22 @@ function Start-PetCommand($id, [string]$cmd, [bool]$agent = $false) {
             Send-Pet ([ordered]@{ t = 'result'; id = $id; ok = $false; out = 'refused: the read-only session could not start'; reason = 'read-only' })
             return
         }
+    } else {
+        # Reuse a persistent Ask/Full runspace when idle so working directory and variables carry across steps.
+        $busyShared = @($S.Jobs | Where-Object { $_.SharedRs }).Count -gt 0
+        if (-not $busyShared) {
+            try {
+                if ($null -eq $S.WorkRs -or $S.WorkRs.RunspaceStateInfo.State -ne 'Opened') {
+                    if ($S.WorkRs) { try { $S.WorkRs.Dispose() } catch { } }
+                    $S.WorkRs = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
+                    $S.WorkRs.Open()
+                }
+                $ps.Runspace = $S.WorkRs
+                $sharedRs = $true
+            } catch {
+                $S.WorkRs = $null
+            }
+        }
     }
     [void]$ps.AddScript($cmd).AddCommand('Out-String').AddParameter('Width', 120)
     # Output goes into our own collection, so what a command printed is still readable if it times out.
@@ -2300,7 +2359,7 @@ function Start-PetCommand($id, [string]$cmd, [bool]$agent = $false) {
     $feed = New-Object System.Management.Automation.PSDataCollection[psobject]
     $feed.Complete()
     $handle = $ps.BeginInvoke($feed, $output)
-    $S.Jobs += @{ Id = $id; Ps = $ps; Rs = $rs; Handle = $handle; Output = $output; Started = Get-Date; Cmd = $cmd; Agent = $agent }
+    $S.Jobs += @{ Id = $id; Ps = $ps; Rs = $rs; SharedRs = $sharedRs; Handle = $handle; Output = $output; Streamed = 0; LastStream = Get-Date; Started = Get-Date; Cmd = $cmd; Agent = $agent }
 }
 
 # Text a job has printed so far.
@@ -2343,7 +2402,20 @@ function Step-Jobs {
         # A job that finished on the same tick as the timeout is a result, not a timeout.
         $done = $job.Handle.IsCompleted
         $timedOut = -not $done -and ((Get-Date) - $job.Started).TotalSeconds -gt 120
-        if (-not $done -and -not $timedOut) { continue }
+        if (-not $done -and -not $timedOut) {
+            # Stream incremental lines to the PET every ~1 s for long-running commands.
+            $curCount = $job.Output.Count
+            if ($curCount -gt $job.Streamed -and ((Get-Date) - $job.LastStream).TotalMilliseconds -ge 1000) {
+                $chunk = ((@($job.Output)[$job.Streamed..($curCount - 1)] | ForEach-Object { [string]$_ }) -join '').Trim()
+                $job.Streamed = $curCount
+                $job.LastStream = Get-Date
+                if ($chunk) {
+                    if ($chunk.Length -gt 240) { $chunk = $chunk.Substring(0, 240) }
+                    Send-Pet ([ordered]@{ t = 'run_out'; id = $job.Id; chunk = $chunk })
+                }
+            }
+            continue
+        }
         [void]$finished.Add($job)
         $out = ''
         $ok = $true
@@ -2354,7 +2426,9 @@ function Step-Jobs {
                 $stopped = $true
                 $ok = $false
                 $out = Get-JobText $job
-                Stop-PsAsync $job.Ps $job.Rs
+                $disposeRs = $job.Rs
+                if ($job.SharedRs) { $disposeRs = $S.WorkRs; $S.WorkRs = $null }
+                Stop-PsAsync $job.Ps $disposeRs
                 $out = (($out + "`r`n" + 'stopped after 2 minutes').Trim())
             } else {
                 $job.Ps.EndInvoke($job.Handle) | Out-Null
@@ -2394,13 +2468,20 @@ function Step-Jobs {
 function Stop-Jobs([string]$why = '') {
     $jobs = @($S.Jobs)
     $S.Jobs = @()
+    $hadShared = $false
     foreach ($job in $jobs) {
-        Stop-PsAsync $job.Ps $job.Rs
+        $disposeRs = $job.Rs
+        if ($job.SharedRs) { $disposeRs = $S.WorkRs; $S.WorkRs = $null; $hadShared = $true }
+        Stop-PsAsync $job.Ps $disposeRs
         if ($why) {
             Add-Log "  stopped: $($job.Cmd)"
             if ($job.Agent) { Add-ChatResult $false $why }
             Send-Pet ([ordered]@{ t = 'result'; id = $job.Id; ok = $false; out = $why; reason = 'declined' })
         }
+    }
+    if (-not $hadShared -and $S.WorkRs) {
+        try { $S.WorkRs.Dispose() } catch { }
+        $S.WorkRs = $null
     }
 }
 
@@ -3090,10 +3171,47 @@ function On-Line([string]$line) {
             Add-Log "$($S.Navi)'s command loop stopped ($([string](Get-Field $msg 'why')))"
         }
         'scan' { Invoke-Scan }
+        'lan_scan' {
+            $info = [ordered]@{ t = 'lan_info'; iface = ''; ip = ''; gateway = ''; dns = ''; devices = @() }
+            try {
+                $cfg = @(Get-NetIPConfiguration -ErrorAction Stop | Where-Object { $_.IPv4Address -and $_.IPv4Address.IPAddress -notlike '10.55.0.*' -and $_.NetAdapter.Status -eq 'Up' } | Select-Object -First 1)
+                if ($cfg.Count -gt 0) {
+                    $info.iface = [string]$cfg[0].InterfaceAlias
+                    $info.ip = [string]$cfg[0].IPv4Address[0].IPAddress
+                    if ($cfg[0].IPv4DefaultGateway) { $info.gateway = [string]$cfg[0].IPv4DefaultGateway[0].NextHop }
+                    if ($cfg[0].DNSServer -and $cfg[0].DNSServer.ServerAddresses) {
+                        $info.dns = (($cfg[0].DNSServer.ServerAddresses | Where-Object { $_ -notmatch ':' } | Select-Object -First 2) -join ', ')
+                    }
+                }
+            } catch { }
+            try {
+                $nbrs = @(Get-NetNeighbor -AddressFamily IPv4 -ErrorAction Stop | Where-Object { $_.State -in @('Reachable', 'Stale', 'Delay', 'Probe') -and $_.IPAddress -notlike '10.55.0.*' -and $_.IPAddress -notlike '224.*' -and $_.IPAddress -notlike '239.*' -and $_.IPAddress -ne '255.255.255.255' } | Select-Object -First 32)
+                $info.devices = @($nbrs | ForEach-Object { [ordered]@{ ip = [string]$_.IPAddress; mac = [string]$_.LinkLayerAddress; name = '' } })
+            } catch { }
+            Send-Pet $info
+            Add-Log "sent PC LAN snapshot ($($info.iface) $($info.ip), $($info.devices.Count) neighbors)"
+        }
         'net_open' { Open-Tunnel (Get-Field $msg 'id') ([string](Get-Field $msg 'host')) ([int](Get-Field $msg 'port')) }
         'jackout' { Add-Log 'PET pressed JACK OUT'; Jack-Out 'PET' }
         'navi' { Set-Navi ([string](Get-Field $msg 'name')) ([string](Get-Field $msg 'art')) }
         'chips' { Build-Chips @(Get-Field $msg 'list') }
+        'playbooks' { $S.Playbooks = @(Get-Field $msg 'list') }
+        'files' {
+            $S.FileUrl = [string](Get-Field $msg 'url')
+            $S.FileToken = [string](Get-Field $msg 'token')
+            if ($S.FileUrl) { Add-Log "file drop ready at $($S.FileUrl)" }
+        }
+        'clip' {
+            $clipText = [string](Get-Field $msg 'text')
+            if ($clipText) {
+                try {
+                    [System.Windows.Forms.Clipboard]::SetText($clipText)
+                    Add-Log "clipboard updated from PET ($($clipText.Length) chars)"
+                } catch {
+                    Add-Log "clipboard update failed: $($_.Exception.Message)"
+                }
+            }
+        }
         'frame' { Apply-Frame $msg }
         'play' { Start-Play $msg }
         'stop_play' {
@@ -3295,6 +3413,173 @@ $btnShowLog.Add_Click({
     $S.ShowLog = -not $S.ShowLog
     Set-View $S.View
     if ($S.ShowLog) { $logBox.ScrollToCaret() } else { $chatLog.ScrollToCaret() }
+})
+$btnPlaybooks.Add_Click({
+    if (-not $S.Linked) { Add-Log 'not linked to the PET yet'; return }
+    $playbookMenu.Items.Clear()
+    $list = @($S.Playbooks)
+    if ($list.Count -eq 0) {
+        $list = @(
+            @{ id = 'net-triage'; name = 'NET TRIAGE'; desc = 'Interfaces, gateway, DNS & connectivity' },
+            @{ id = 'startup-audit'; name = 'STARTUP AUDIT'; desc = 'Login items & background services' },
+            @{ id = 'crash-triage'; name = 'CRASH TRIAGE'; desc = 'Recent system/app errors & uptime' },
+            @{ id = 'disk-audit'; name = 'DISK AUDIT'; desc = 'Drive space & temp folder sizes' },
+            @{ id = 'health-check'; name = 'HEALTH CHECK'; desc = 'OS, security & top memory processes' }
+        )
+    }
+    foreach ($pb in $list) {
+        $pbId = [string](Get-Field $pb 'id')
+        $pbName = [string](Get-Field $pb 'name')
+        $pbDesc = [string](Get-Field $pb 'desc')
+        if (-not $pbId) { $pbId = [string]$pb.id; $pbName = [string]$pb.name; $pbDesc = [string]$pb.desc }
+        $item = $playbookMenu.Items.Add("$pbName  -  $pbDesc")
+        $item.Tag = $pbId
+        $item.Add_Click({
+            param($s, $e)
+            if ($S.Linked) {
+                Add-Log "playbook requested: $($s.Tag)"
+                Send-Pet ([ordered]@{ t = 'playbook'; id = [string]$s.Tag })
+            }
+        })
+    }
+    $playbookMenu.Show($btnPlaybooks, (New-Object System.Drawing.Point(0, $btnPlaybooks.Height)))
+})
+$btnSnap.Add_Click({
+    if (-not $S.Linked) { Add-Log 'not linked to the PET yet'; return }
+    $title = ''
+    $ctxLines = @()
+    try {
+        $wins = @(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle } | Select-Object -First 8)
+        if ($wins.Count -gt 0) {
+            $title = $wins[0].MainWindowTitle
+            $ctxLines += 'Open windows: ' + (($wins | ForEach-Object { "$($_.ProcessName): $($_.MainWindowTitle)" }) -join ' ; ')
+        }
+    } catch { }
+    try {
+        if ([System.Windows.Forms.Clipboard]::ContainsText()) {
+            $clip = ([System.Windows.Forms.Clipboard]::GetText() -replace '\s+', ' ').Trim()
+            if ($clip.Length -gt 400) { $clip = $clip.Substring(0, 400) }
+            if ($clip) { $ctxLines += "Clipboard: $clip" }
+        }
+    } catch { }
+    $imgB64 = ''
+    try {
+        $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+        $bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+        $g.Dispose()
+        $tw = [Math]::Min(640, $b.Width)
+        $th = [int][Math]::Round($b.Height * ($tw / [double]$b.Width))
+        $small = New-Object System.Drawing.Bitmap($tw, $th)
+        $g2 = [System.Drawing.Graphics]::FromImage($small)
+        $g2.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $g2.DrawImage($bmp, 0, 0, $tw, $th)
+        $g2.Dispose()
+        $bmp.Dispose()
+        $ms = New-Object System.IO.MemoryStream
+        $small.Save($ms, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+        $small.Dispose()
+        $raw = $ms.ToArray()
+        $ms.Dispose()
+        if ($raw.Length -le 480000) { $imgB64 = [Convert]::ToBase64String($raw) }
+    } catch { }
+    $txt = ($ctxLines -join ' | ')
+    Send-Pet ([ordered]@{ t = 'snap'; title = $title; text = $txt; image = $imgB64; ask = $false })
+    Add-Chat 'you' "[SNAP attached: $(if ($title) { $title } else { 'screen' }) - ask $($S.Navi) about it]"
+    Add-Log "snap sent ($(if ($imgB64) { [int]($imgB64.Length * 3 / 4 / 1024) } else { 0 }) KB image)"
+})
+$btnClip.Add_Click({
+    if (-not $S.Linked) { Add-Log 'not linked to the PET yet'; return }
+    try {
+        if (-not [System.Windows.Forms.Clipboard]::ContainsText()) { Add-Log 'clipboard has no text'; return }
+        $txt = [System.Windows.Forms.Clipboard]::GetText()
+        if ($txt.Length -gt 65536) { $txt = $txt.Substring(0, 65536) }
+        Send-Pet ([ordered]@{ t = 'clip'; text = $txt })
+        Add-Log "sent clipboard to PET ($($txt.Length) chars)"
+    } catch {
+        Add-Log "clipboard read failed: $($_.Exception.Message)"
+    }
+})
+$btnFiles.Add_Click({
+    if (-not $S.Linked -or -not $S.FileUrl -or -not $S.FileToken) {
+        Add-Log 'file drop is not ready yet (link to the PET first)'
+        return
+    }
+    $fDlg = New-Object System.Windows.Forms.Form
+    $fDlg.Text = 'PET-os File Drop'
+    $fDlg.Size = New-Object System.Drawing.Size(560, 420)
+    $fDlg.StartPosition = 'CenterParent'
+    $fDlg.BackColor = $cFrame
+    $fDlg.ForeColor = $cText
+    $cb = New-Object System.Windows.Forms.ComboBox
+    $cb.DropDownStyle = 'DropDownList'
+    $cb.Location = New-Object System.Drawing.Point(12, 12)
+    $cb.Size = New-Object System.Drawing.Size(180, 26)
+    [void]$cb.Items.AddRange(@('drop', 'roms', 'reports', 'snaps', 'lan-reports'))
+    $cb.SelectedIndex = 0
+    $lv = New-Object System.Windows.Forms.ListBox
+    $lv.Location = New-Object System.Drawing.Point(12, 48)
+    $lv.Size = New-Object System.Drawing.Size(520, 280)
+    $lv.BackColor = $cPlate
+    $lv.ForeColor = $cText
+    $btnUp = New-Object System.Windows.Forms.Button
+    $btnUp.Text = 'Upload...'
+    $btnUp.Location = New-Object System.Drawing.Point(12, 338)
+    $btnUp.Size = New-Object System.Drawing.Size(110, 30)
+    $btnDown = New-Object System.Windows.Forms.Button
+    $btnDown.Text = 'Download...'
+    $btnDown.Location = New-Object System.Drawing.Point(132, 338)
+    $btnDown.Size = New-Object System.Drawing.Size(110, 30)
+    $btnRef = New-Object System.Windows.Forms.Button
+    $btnRef.Text = 'Refresh'
+    $btnRef.Location = New-Object System.Drawing.Point(252, 338)
+    $btnRef.Size = New-Object System.Drawing.Size(90, 30)
+    $refreshFn = {
+        $lv.Items.Clear()
+        try {
+            $b = [string]$cb.SelectedItem
+            $resp = Invoke-RestMethod -Uri "$($S.FileUrl)/api/files?bucket=$b" -Headers @{ 'X-Pet-Token' = $S.FileToken } -TimeoutSec 8
+            foreach ($f in @($resp.files)) { [void]$lv.Items.Add($f.name) }
+        } catch { [void]$lv.Items.Add("(error: $($_.Exception.Message))") }
+    }
+    $cb.Add_SelectedIndexChanged($refreshFn)
+    $btnRef.Add_Click($refreshFn)
+    $btnUp.Add_Click({
+        $od = New-Object System.Windows.Forms.OpenFileDialog
+        if ($od.ShowDialog($fDlg) -eq 'OK') {
+            try {
+                $b = [string]$cb.SelectedItem
+                $fn = [System.IO.Path]::GetFileName($od.FileName)
+                $enc = [Uri]::EscapeDataString($fn)
+                $wc = New-Object System.Net.WebClient
+                $wc.Headers.Add('X-Pet-Token', $S.FileToken)
+                [void]$wc.UploadFile("$($S.FileUrl)/api/files/$b/$enc", 'PUT', $od.FileName)
+                Add-Log "uploaded $fn to PET ($b)"
+                & $refreshFn
+            } catch { Add-Log "upload failed: $($_.Exception.Message)" }
+        }
+    })
+    $btnDown.Add_Click({
+        if (-not $lv.SelectedItem) { return }
+        $fn = [string]$lv.SelectedItem
+        $sd = New-Object System.Windows.Forms.SaveFileDialog
+        $sd.FileName = $fn
+        if ($sd.ShowDialog($fDlg) -eq 'OK') {
+            try {
+                $b = [string]$cb.SelectedItem
+                $enc = [Uri]::EscapeDataString($fn)
+                $wc = New-Object System.Net.WebClient
+                $wc.Headers.Add('X-Pet-Token', $S.FileToken)
+                $wc.DownloadFile("$($S.FileUrl)/api/files/$b/$enc", $sd.FileName)
+                Add-Log "downloaded $fn from PET ($b)"
+            } catch { Add-Log "download failed: $($_.Exception.Message)" }
+        }
+    })
+    $fDlg.Controls.AddRange(@($cb, $lv, $btnUp, $btnDown, $btnRef))
+    & $refreshFn
+    [void]$fDlg.ShowDialog($form)
+    $fDlg.Dispose()
 })
 $btnMic.Add_MouseDown({ Start-Mic })
 $btnMic.Add_MouseUp({ Stop-Mic })

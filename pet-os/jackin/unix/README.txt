@@ -44,10 +44,23 @@ the PET's. [T] twice again forgets it.
 Safe defaults
 -------------
 Both the GUI and terminal clients always start in Read mode with Share PC
-Internet off. They never run a PET command unless you switch to Ask mode and
-explicitly confirm each command, and never share this computer's Internet
-unless you turn NET on. In Share PC Internet mode, loopback, link-local, and
-the PET's own address are refused.
+Internet off. In Read mode only read-only inspection commands are allowed and
+secret paths (`.ssh`, `.aws`, `.kube`, `.gnupg`, browser credential stores,
+private keys, etc.) are always blocked. In the GUI (`jackin-gui.py`), switching
+to Ask prompts per command, and Full runs non-destructive commands automatically
+while still prompting for destructive ones (rm, kill, chmod, sudo, etc.). The
+GUI also supports Battle-Chip Playbooks, Snap context capture, two-way File
+Drop, two-way Clipboard sync, persistent working directory, streaming output,
+and Reverse LAN Tech.
+
+Wireless / Tailscale Jack In:
+  python3 jackin-gui.py --pet <pet-tailscale-ip> --port 7347
+  (requires pairing the machine with [T] twice over USB first).
+
+Locked-down machine (zero scripts):
+  Open http://10.55.0.1:7340 in any browser while Jack In is slotted on the PET
+  for the built-in Web HUD (Navi text/voice chat, PET chip mirror, media player,
+  file drop, and clipboard sync).
 
 Remaining gaps vs the Windows app
 ---------------------------------

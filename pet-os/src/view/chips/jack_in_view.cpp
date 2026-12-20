@@ -148,6 +148,12 @@ void JackInView::render_waiting(const JackInChip& jack) {
     text(body_, clip_cols("Waiting for the PC on " + jack.listen_address() + "...", kCols), fonts_.small, kLilac,
          kLeft, y);
     y += kRowH;
+    if (jack.web_hud_port() > 0) {
+        text(body_,
+             clip_cols("or open http://" + jack.listen_address() + ":" + std::to_string(jack.web_hud_port()), kCols),
+             fonts_.small, kGold, kLeft, y);
+        y += kRowH;
+    }
     if (!jack.usb_status().empty()) {
         text(body_, clip_cols(jack.usb_status(), kCols), fonts_.small, jack.usb_ok() ? kDim : kYellow, kLeft, y);
         y += kRowH;

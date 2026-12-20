@@ -105,5 +105,10 @@ void set_proxy_env(const std::string& proxy_url);
 std::string proxy_url();
 // True while set_proxy_env has a proxy set (the status bar shows "PC NET").
 bool proxy_active();
+// Parses "http://127.0.0.1:3128" into host + port.
+bool parse_proxy_host_port(const std::string& url, std::string& host, int& port);
+// Opens an HTTP CONNECT tunnel through proxy_host:proxy_port to target_host:target_port
+// and bridges STDIN/STDOUT bidirectionally (used by ssh -o ProxyCommand=...). Returns 0 on clean EOF.
+int proxy_connect_stdio(const std::string& proxy_host, int proxy_port, const std::string& target_host, int target_port);
 
 } // namespace platform::jack

@@ -102,6 +102,9 @@ public:
     // Parses Alice's answer into a suggestion (public for snapshot tests).
     void on_ask_reply(const BridgeReply& reply);
     void connect(size_t host);
+    // Builds the ssh argv; when proxy_url is non-empty, adds ProxyCommand using self_exe --proxy-connect.
+    static std::vector<std::string> build_ssh_argv(const model::PetConfig& config, const Host& host,
+                                                   const std::string& proxy_url, const std::string& self_exe = "");
 
 private:
     void probe_all();

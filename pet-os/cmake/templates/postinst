@@ -34,6 +34,11 @@ if [ "$1" = "configure" ]; then
     fi
     # Force usb-gadget.sh to rebuild the Jack In drive image with this package's client scripts.
     rm -f /var/lib/pet-os/jackin.img /var/lib/pet-os/jackin.img.sha256
+    # Enable the root socket-activated helper (0 idle RAM; works through bwrap --unshare-user).
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable --now pet-os-helper.socket >/dev/null 2>&1 || true
+    fi
 fi
 
 exit 0

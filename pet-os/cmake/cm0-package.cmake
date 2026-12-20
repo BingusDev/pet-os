@@ -77,6 +77,13 @@ install(PROGRAMS "${CMAKE_CURRENT_SOURCE_DIR}/jackin/usb-gadget.sh"
     "${CMAKE_CURRENT_SOURCE_DIR}/libexec/set-clock.sh"
     DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/pet-os"
 )
+# Root systemd socket-activated helper so Jack In and clock sync work even when
+# pet-os runs inside a bwrap --unshare-user sandbox (where NoNewPrivs blocks sudo).
+install(FILES
+    "${CMAKE_CURRENT_LIST_DIR}/templates/pet-os-helper.socket"
+    "${CMAKE_CURRENT_LIST_DIR}/templates/pet-os-helper@.service"
+    DESTINATION "lib/systemd/system"
+)
 # macOS/Linux client, launchers and README; usb-gadget.sh copies these onto the drive.
 install(PROGRAMS
     "${CMAKE_CURRENT_SOURCE_DIR}/jackin/unix/JackIn.command"

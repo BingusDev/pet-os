@@ -10,8 +10,8 @@ JackIn-WebView2 cache folder when playing Retro games).
     Defender, top programs) and only allows safe read-only checks.
   * ASK: lets you type into mirrored PET chips and asks Yes/No before running
     each PET PowerShell command as you.
-  * FULL: runs PET PowerShell commands automatically, still asking Yes/No for
-    destructive ones. Click READ at any time to go back to read-only.
+  * FULL: runs PET PowerShell commands automatically with no Yes/No prompts,
+    including destructive ones. Click READ at any time to go back to read-only.
 - Run as admin... (in the left sidebar) shows the normal Windows UAC prompt.
   Nothing gets admin unless you click Yes.
 - NET (in the top bar) lets the PET borrow this PC's internet while it is on

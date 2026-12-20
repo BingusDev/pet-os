@@ -23,8 +23,8 @@
 #  - Chat with your Navi (the PET's [navi] name and picture; Alice and alice.png until it says):
 #    type (Enter sends), or hold MIC (or F9) to talk; answers can be read aloud.
 #    The Navi can run PowerShell here to answer you: each command it sends goes through the access
-#    mode (READ: read-only commands only, run in a locked-down session; ASK: Yes/No for each; FULL: Yes/No only for destructive
-#    ones) and its output goes back to it automatically; after 25 commands (8 in Read/Ask)
+#    mode (READ: read-only commands only, run in a locked-down session; ASK: Yes/No for each; FULL: runs everything with no
+#    prompts) and its output goes back to it automatically; after 25 commands (8 in Read/Ask)
 #    for one message you are asked whether it keeps going.
 #  - Jellyfin video and Retro games picked on the PET's chip play HERE in the
 #    NOW PLAYING area: video in Windows Media Player (Esc or STOP comes back to
@@ -2249,7 +2249,7 @@ function Start-PetCommand($id, [string]$cmd, [bool]$agent = $false) {
         if (-not $agent) { Show-Ask 'full' }
         return
     }
-    $danger = ($mode -ne 'Read') -and (Test-Destructive $cmd)
+    $danger = ($mode -eq 'Ask') -and (Test-Destructive $cmd)   # Full never prompts (Holden, 2026-12-20)
     if ($agent) { Add-ChatCmd $cmd $(if ($danger) { 'destructive: waiting for your Yes/No' } elseif ($mode -eq 'Ask') { 'waiting for your Yes/No' } else { '' }) }
     if ($mode -eq 'Ask' -or $danger) {
         $S.AskStale = $false

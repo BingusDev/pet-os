@@ -24,6 +24,7 @@
 #include "platform/file_drop.h"
 #include "platform/jack_link.h"
 #include "platform/media_relay.h"
+#include "platform/priv_helper.h"
 #include "platform/web_hud.h"
 #include "platform/net.h"
 #include "platform/device_status.h"
@@ -44,6 +45,7 @@
 
 #include <unistd.h>
 #include <arpa/inet.h>
+#include <sys/un.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <thread>
@@ -2658,6 +2660,70 @@ void test_web_hud() {
     std::filesystem::remove_all(tmp);
 }
 
+void test_priv_helper() {
+    using namespace platform::helper;
+    // Allowlist mapping from argv -> canonical request.
+    CHECK(argv_to_request({"sudo", "-n", "/usr/libexec/pet-os/usb-gadget.sh", "up"}) == "gadget up");
+    CHECK(argv_to_request({"/usr/libexec/pet-os/usb-gadget.sh", "down"}) == "gadget down");
+    CHECK(argv_to_request({"sudo", "-n", "/usr/libexec/pet-os/usb-gadget.sh", "status"}) == "gadget status");
+    CHECK(argv_to_request({"sudo", "-n", "/usr/libexec/pet-os/set-clock.sh", "1766210000"}) == "clock 1766210000");
+
+    // Non-allowlisted commands or malformed args are rejected.
+    CHECK(argv_to_request({"sudo", "-n", "/usr/libexec/pet-os/usb-gadget.sh", "image"}).empty());
+    CHECK(argv_to_request({"sudo", "-n", "/usr/libexec/pet-os/usb-gadget.sh", "up;id"}).empty());
+    CHECK(argv_to_request({"sudo", "-n", "/usr/libexec/pet-os/set-clock.sh", "12345"}).empty());
+    CHECK(argv_to_request({"sudo", "-n", "/bin/sh", "-c", "id"}).empty());
+    CHECK(request_to_host_argv("gadget up") ==
+          (std::vector<std::string>{"/usr/libexec/pet-os/usb-gadget.sh", "up"}));
+    CHECK(request_to_host_argv("clock 1766210000") ==
+          (std::vector<std::string>{"/usr/libexec/pet-os/set-clock.sh", "1766210000"}));
+    CHECK(request_to_host_argv("gadget image").empty());
+    CHECK(request_to_host_argv("clock 1766210000;id").empty());
+
+    // Live AF_UNIX round-trip with SO_PEERCRED and mocked host root runner.
+    const std::filesystem::path sock = std::filesystem::temp_directory_path() / "pet-os-helper-test.sock";
+    std::error_code ec;
+    std::filesystem::remove(sock, ec);
+    const int listen_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(listen_fd >= 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, sock.c_str(), sizeof(addr.sun_path) - 1);
+    CHECK(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    CHECK(::listen(listen_fd, 4) == 0);
+
+    std::thread server([listen_fd]() {
+        for (int i = 0; i < 2; ++i) {
+            const int c = ::accept(listen_fd, nullptr, nullptr);
+            if (c < 0) break;
+            (void)serve_fd(c, [](const std::vector<std::string>& argv, std::string& out, int) {
+                out = "ran:" + argv[0] + ":" + argv[1] + "\n";
+                return argv[1] == "down" ? 7 : 0;
+            });
+            ::close(c);
+        }
+    });
+
+    // 1) run_privileged automatically routes `sudo -n /usr/libexec/pet-os/usb-gadget.sh up` through the socket.
+    std::string out;
+    const int rc1 = run_privileged({"sudo", "-n", "/usr/libexec/pet-os/usb-gadget.sh", "up"}, out, 5000, sock.string());
+    CHECK(rc1 == 0);
+    CHECK(out == "ran:/usr/libexec/pet-os/usb-gadget.sh:up\n");
+
+    // 2) Propagates non-zero exit code & output from helper.
+    const int rc2 = run_privileged({"/usr/libexec/pet-os/usb-gadget.sh", "down"}, out, 5000, sock.string());
+    CHECK(rc2 == 7);
+    CHECK(out == "ran:/usr/libexec/pet-os/usb-gadget.sh:down\n");
+
+    server.join();
+    ::close(listen_fd);
+    std::filesystem::remove(sock, ec);
+
+    // 3) Missing socket returns false cleanly (allowing sudo fallback).
+    int rc3 = 0;
+    CHECK(!call_helper(sock.string(), "gadget status", out, rc3, 1000));
+}
+
 int main() {
     // Nothing here may write to the real home folder (Jack In reports, trusted PCs).
     const std::filesystem::path home = std::filesystem::temp_directory_path() / "pet-os-tests-home";
@@ -2720,6 +2786,7 @@ int main() {
         {"file_drop_and_clipboard", test_file_drop_and_clipboard},
         {"jack_milestone_c", test_jack_milestone_c},
         {"web_hud", test_web_hud},
+        {"priv_helper", test_priv_helper},
     };
     for (const auto& [name, fn] : tests) {
         const int before = g_failures;

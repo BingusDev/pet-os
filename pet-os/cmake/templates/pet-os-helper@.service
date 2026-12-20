@@ -1,0 +1,11 @@
+[Unit]
+Description=PET-os privileged helper (per-connection)
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/pet-os --helper-serve
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+KillMode=process
+TimeoutStartSec=45

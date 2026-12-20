@@ -8,6 +8,7 @@
 #include "platform/clock_sync.h"
 #include "platform/json.h"
 #include "platform/net.h"
+#include "platform/priv_helper.h"
 #include "platform/process.h"
 #include "viewmodel/alice_viewmodel.h"
 #include "viewmodel/chips/terminal_chip.h"
@@ -291,7 +292,7 @@ JackInChip::~JackInChip() {
     if (sharing_) platform::jack::set_proxy_env("");
     if (usb_want_up_ && !config_.jack_gadget_down.empty()) {
         std::string out;
-        platform::proc::run_capture(platform::proc::split_command(config_.jack_gadget_down), out, 5000);
+        platform::helper::run_privileged(platform::proc::split_command(config_.jack_gadget_down), out, 5000);
     }
 }
 
@@ -366,7 +367,7 @@ void JackInChip::submit_gadget(bool up) {
             GadgetResult r;
             r.up = next.up;
             r.seq = next.seq;
-            r.code = platform::proc::run_capture(platform::proc::split_command(next.cmd), r.text, kGadgetTimeoutMs);
+            r.code = platform::helper::run_privileged(platform::proc::split_command(next.cmd), r.text, kGadgetTimeoutMs);
             std::lock_guard<std::mutex> inner(queue->mutex);
             queue->done.push_back(std::move(r));
         }

@@ -9,7 +9,6 @@
 #include "platform/net.h"
 #include "platform/process.h"
 #include "viewmodel/alice_viewmodel.h"
-#include "viewmodel/chips/jack_in_chip.h"
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -575,58 +574,10 @@ void LanTechChip::handle_char(const std::string& utf8) {
         new_only_ = !new_only_;
         scroll_ = 0;
         touch();
-    } else if (c == 'p' && pc_link::connected()) {
-        pc_link::request_pc_lan();
-        running_ = true;
-        view_ = View::Test;
-        headline_ = "PC LAN (" + pc_link::host() + ")";
-        status_ = "asking " + pc_link::host() + " for its LAN info...";
-        for (auto& check : checks_) {
-            check.state = State::Pending;
-            check.value = "...";
-        }
-        touch();
     }
 }
 
 void LanTechChip::tick(uint32_t) {
-    pc_link::PcLanInfo pc_lan;
-    while (pc_link::take_pc_lan(pc_lan)) {
-        running_ = false;
-        sweeping_ = false;
-        iface_ = pc_lan.iface.empty() ? "PC" : ("PC:" + pc_lan.iface);
-        own_ip_ = pc_lan.ip;
-        gateway_ = pc_lan.gateway;
-        if (checks_.size() >= kCheckCount) {
-            checks_[kLink].state = pc_lan.ip.empty() ? State::Fail : State::Ok;
-            checks_[kLink].value = pc_lan.iface.empty() ? pc_lan.host : pc_lan.iface + " (" + pc_lan.host + ")";
-            checks_[kDhcp].state = pc_lan.ip.empty() ? State::Fail : State::Ok;
-            checks_[kDhcp].value = pc_lan.ip.empty() ? "no IP" : pc_lan.ip;
-            checks_[kGateway].state = pc_lan.gateway.empty() ? State::Warn : State::Ok;
-            checks_[kGateway].value = pc_lan.gateway.empty() ? "none" : pc_lan.gateway;
-            checks_[kDns].state = pc_lan.dns.empty() ? State::Warn : State::Ok;
-            checks_[kDns].value = pc_lan.dns.empty() ? "none" : pc_lan.dns;
-            checks_[kInternet].state = pc_lan.ip.empty() ? State::Fail : State::Ok;
-            checks_[kInternet].value = "via " + pc_lan.host;
-            checks_[kSwitch].state = State::Ok;
-            checks_[kSwitch].value = std::to_string(pc_lan.devices.size()) + " ARP neighbors";
-        }
-        devices_.clear();
-        for (const auto& d : pc_lan.devices) {
-            Device dev;
-            dev.ip = d.ip;
-            dev.mac = d.mac;
-            dev.name = d.name;
-            dev.self = (!pc_lan.ip.empty() && d.ip == pc_lan.ip);
-            devices_.push_back(std::move(dev));
-        }
-        verdict_ok_ = !pc_lan.ip.empty();
-        headline_ = "PC LAN (" + pc_lan.host + ")";
-        verdict_ = verdict_ok_ ? ("Inspected " + pc_lan.host + "'s network. [D] neighbors")
-                               : (pc_lan.host + " reported no active LAN IP.");
-        status_ = "PC LAN snapshot from " + pc_lan.host;
-        touch();
-    }
     Result r;
     while (results_.poll(r)) {
         switch (r.kind) {

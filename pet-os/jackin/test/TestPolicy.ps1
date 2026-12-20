@@ -15,13 +15,13 @@ if ($errors -and @($errors).Count -gt 0) {
 Write-Host "parse ok: $App"
 
 # Load only the policy functions and the lists they use.
-$want = @('Get-CmdAst', 'Get-CmdCalls', 'Get-CmdMethods', 'Get-CmdStaticCalls', 'Get-CmdTypes', 'Get-ForEachMembers', 'Test-SecretPath', 'Test-ReadOnly',
+$want = @('Get-CmdAst', 'Get-CmdCalls', 'Get-CmdMethods', 'Get-CmdStaticCalls', 'Get-CmdTypes', 'Get-ForEachMembers', 'Test-ReadOnly',
     'Test-Destructive', 'New-ReadRunspace')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
     if ($want -contains $f.Name) { . ([scriptblock]::Create($f.Extent.Text)) }
 }
 foreach ($a in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $false)) {
-    if ($a.Left.Extent.Text -in @('$ReadVerbs', '$ReadNames', '$ReadNative', '$ReadRefused', '$ReadMethods', '$ReadTypes', '$ReadSecretPatterns', '$DangerMembers')) {
+    if ($a.Left.Extent.Text -in @('$ReadVerbs', '$ReadNames', '$ReadNative', '$ReadRefused', '$ReadMethods', '$ReadTypes', '$DangerMembers')) {
         . ([scriptblock]::Create($a.Extent.Text))
     }
 }
@@ -41,13 +41,7 @@ $readOk = @('Get-Process | Sort-Object WS -Descending | Select-Object -First 5',
     'Get-CimInstance Win32_LogicalDisk | ForEach-Object { [pscustomobject]@{ Drive = $_.DeviceID; Free = [int]($_.FreeSpace / 1GB) } }',
     'powercfg /list', 'dsregcmd /status', 'gpresult /r', 'Get-Service | Sort-Object Status | Format-Table -AutoSize', 'ping.exe 10.55.0.1',
     'Get-ChildItem | Where-Object Length -gt 1MB | Measure-Object Length -Sum', 'Resolve-DnsName example.com', 'Get-Date | Out-String',
-    'w32tm /query /status', 'arp -a', 'manage-bde -status', 'nbtstat -n',
-    # Battle-Chip Playbooks (all must pass READ mode)
-    'ipconfig /all; Test-NetConnection 1.1.1.1 -Port 443 -InformationLevel Quiet; Resolve-DnsName cloudflare.com -ErrorAction SilentlyContinue | Select-Object -First 3',
-    'Get-CimInstance Win32_StartupCommand | Select-Object Name, Location, Command | Format-Table -AutoSize',
-    "Get-WinEvent -FilterHashtable @{LogName='System','Application'; Level=1,2} -MaxEvents 12 -ErrorAction SilentlyContinue | Select-Object TimeCreated, ProviderName, Id, Message | Format-Table -Wrap",
-    "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object DeviceID, @{N='FreeGB';E={[int](`$_.FreeSpace/1GB)}}, @{N='SizeGB';E={[int](`$_.Size/1GB)}}; Get-ChildItem `$env:TEMP -ErrorAction SilentlyContinue | Measure-Object Length -Sum",
-    'Get-CimInstance Win32_OperatingSystem | Select-Object Caption, LastBootUpTime, FreePhysicalMemory; Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, AntivirusSignatureLastUpdated; Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 8 Name, Id')
+    'w32tm /query /status', 'arp -a', 'manage-bde -status', 'nbtstat -n')
 $readNo = @('Remove-Item C:\temp\x', 'Stop-Process -Name OneDrive', 'ipconfig /release', 'Set-Content x.txt hi', 'sc stop x', 'sc.exe stop wuauserv',
     'Get-Process > procs.txt', 'Get-Process | ForEach-Object { $_.Kill() }', '& $cmd', 'iex "whoami"', 'New-Item x -ItemType File',
     '[IO.File]::Delete("x")', 'Restart-Service spooler', 'Get-Process | Stop-Process', 'cmd /c dir', 'this is ( not valid',
@@ -68,12 +62,7 @@ $readNo = @('Remove-Item C:\temp\x', 'Stop-Process -Name OneDrive', 'ipconfig /r
     'C:\Windows\System32\ipconfig.exe /all', 'Microsoft.PowerShell.Security\Get-Credential', 'ipconfig -release', 'ipconfig -flushdns',
     'ipconfig /all /release', 'w32tm -resync', 'w32tm /query /status /resync', 'gpresult -h C:\temp\r.html', 'gpresult /r /h C:\temp\r.html',
     'powercfg /list /h off', 'powercfg /list -output C:\temp\p.txt', 'manage-bde -status -off C:', 'arp -a -d *', 'arp /d *',
-    'nbtstat -n -R', 'nbtstat /RR', '$f = "/release"; ipconfig $f', 'ipconfig $("/release")', 'ipconfig @args', '$m = "ToString"; (Get-Date).$m()',
-    # Read-mode secret path denylist
-    'Get-Content C:\Users\alice\.ssh\id_rsa', 'Get-ChildItem C:\Users\alice\.aws', 'Get-Content C:\Users\alice\.kube\config',
-    'Get-Content C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Login Data', 'Get-Content C:\Users\alice\secrets.kdbx',
-    'Get-Content C:\Users\alice\cert.pem', 'Get-Content C:\Users\alice\AppData\Roaming\PET-os\jackin-trust.dat',
-    'Get-ChildItem C:\Users\alice\AppData\Roaming\Mozilla\Firefox\Profiles', 'Get-Content C:\Users\alice\.git-credentials')
+    'nbtstat -n -R', 'nbtstat /RR', '$f = "/release"; ipconfig $f', 'ipconfig $("/release")', 'ipconfig @args', '$m = "ToString"; (Get-Date).$m()')
 $destructive = @('Remove-Item C:\temp -Recurse', 'del x', 'rd /s /q x', 'Stop-Process -Id 4', 'taskkill /im x.exe /f', 'Uninstall-Package x',
     'msiexec /x {GUID}', 'winget uninstall foo', 'Set-MpPreference -DisableRealtimeMonitoring $true', 'Disable-NetAdapter Wi-Fi',
     'reg delete HKCU\Software\X /f', 'bcdedit /set safeboot minimal', 'shutdown /r /t 0', 'Restart-Computer', 'net user bob /add',

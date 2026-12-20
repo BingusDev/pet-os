@@ -6,10 +6,9 @@
 
 #include "model/pet_config.h"
 
-#include "platform/file_drop.h"
+#include <chrono>
 #include "platform/jack_link.h"
 #include "platform/media_relay.h"
-#include "platform/web_hud.h"
 #include "viewmodel/chip_module.h"
 #include "viewmodel/chips/bridge_client.h"
 #include "viewmodel/chips/jack_store.h"
@@ -34,8 +33,6 @@ namespace pc_link {
 bool connected();
 const std::string& host();
 void send(const std::string& json);
-const std::string& clipboard();
-void send_clipboard(const std::string& text);
 // Puts an upstream file (a Jellyfin stream) behind the PET's media relay on the
 // link; returns the full http://10.55.0.1:<port>/m/<token>/<name> URL, or "".
 std::string relay_file(const std::string& upstream_url, const std::vector<std::string>& headers,
@@ -54,23 +51,6 @@ struct Progress {
     std::string error;
 };
 bool take_progress(Progress& progress);
-
-// Reverse LAN Tech: network & neighbor snapshot from the linked PC.
-struct PcLanDevice {
-    std::string ip;
-    std::string mac;
-    std::string name;
-};
-struct PcLanInfo {
-    std::string host;
-    std::string iface;
-    std::string ip;
-    std::string gateway;
-    std::string dns;
-    std::vector<PcLanDevice> devices;
-};
-void request_pc_lan();
-bool take_pc_lan(PcLanInfo& info);
 }  // namespace pc_link
 
 // JACK IN (chip 002), mockups/comms.html screen 6 and pet.html screens 5-6.
@@ -96,34 +76,17 @@ public:
         bool have{false};
         int cpu{-1};          // percent
         int ram{-1};          // percent used
-        std::string disk;     // "C:" or "/"
+        std::string disk;     // "C:"
         int disk_free{-1};    // percent free
         int startup{-1};      // startup items
         std::string defender; // "on" / "off" / "?"
         std::string defender_since;
-        bool reboot_pending{false};
-        int battery{-1};      // percent (0..100), -1 if none/unknown
-        int temp_c{-1};       // CPU/system temp in C, -1 if unknown
-        std::string net_dns;  // short network/DNS summary
-        int recent_errors{-1};
-        std::string error_sample;
         struct Hog {
             std::string name;
             int mb{0};
         };
         std::vector<Hog> top;
     };
-
-    struct Playbook {
-        const char* id;
-        const char* name;
-        const char* desc;
-        const char* win_cmd;
-        const char* unix_cmd;
-    };
-    static const std::vector<Playbook>& playbooks();
-    static const Playbook* find_playbook(const std::string& id);
-    static bool is_unix_os(const std::string& os);
 
     struct LogLine {
         enum class Kind { Pending, Ok, Fail, Note } kind{Kind::Note};
@@ -167,7 +130,7 @@ public:
     bool chat_waiting() const { return chat_waiting_; }
     // PC access mode from hello/state: "read", "ask" or "full".
     const std::string& mode() const { return mode_; }
-    // Alice running PowerShell/shell on the PC for one chat message: her commands go
+    // Alice running PowerShell on the PC for one chat message: her commands go
     // to the PC (which decides per mode), their output comes back to her.
     bool agent_running() const { return agent_running_; }
     int agent_steps() const { return agent_steps_; }
@@ -195,20 +158,7 @@ public:
     }
 
     // One control line from the PC (public for tests and snapshots).
-    // When `from_lan` is true (wireless/Tailscale listener), hello requires a [T] trust token.
-    void on_line(const std::string& line, bool from_lan = false);
-    bool lan_client() const { return client_kind_ == ClientKind::LanTcp; }
-    bool web_hud_client() const { return client_kind_ == ClientKind::WebHud; }
-    bool web_hud_listening() const { return web_hud_.listening(); }
-    int web_hud_port() const {
-        return (config_.jack_web_hud && config_.jack_web_port >= 0)
-                   ? (web_hud_.listening() ? web_hud_.port() : config_.jack_web_port)
-                   : 0;
-    }
-    void set_web_hud_html(std::filesystem::path path) { web_hud_.set_html_path(std::move(path)); }
-    std::string active_listen_address() const {
-        return lan_client() && !config_.jack_lan_listen.empty() ? config_.jack_lan_listen : config_.jack_listen;
-    }
+    void on_line(const std::string& line);
     // Alice's answer to the latest ask (an older one still in flight is then ignored).
     void on_alice_reply(const BridgeReply& reply);
     // Alice's answer to a chat typed or spoken in the PC app (sent back to the PC too).
@@ -224,13 +174,10 @@ public:
                                     const std::string& last = "");
     // The text report written when a session ends (public for tests).
     std::string report_text(const std::string& why) const;
-    // Splits Alice's answer into her words and a "CMD:" shell/PowerShell line (if any).
+    // Splits Alice's answer into her words and a "CMD:" PowerShell line (if any).
     static void split_reply(const std::string& reply, std::string& words, std::string& command);
     // The bridge prompt for a chat message typed on the PC, telling Alice the mode and the CMD: rule.
     static std::string chat_prompt(const std::string& host, const std::string& mode, const std::string& text);
-    // OS-, admin-, scan- and context-aware bridge prompt used by live Jack In sessions.
-    static std::string chat_prompt(const std::string& host, const std::string& os, bool admin, const std::string& mode,
-                                   const Scan& scan, const std::string& text, const std::string& context = "");
     // The next agent turn: a command's output (or why it didn't run) back to Alice.
     static std::string output_prompt(const std::string& mode, const std::string& cmd, bool ok,
                                      const std::string& reason, const std::string& out);
@@ -281,19 +228,8 @@ public:
     std::string relay_site(const std::string& origin, const std::vector<std::string>& headers, const std::string& path);
     bool take_progress(pc_link::Progress& progress);
     void send_line(const std::string& json) { send(json); }
-    const std::string& clipboard() const { return clipboard_; }
-    void send_clipboard(const std::string& text);
-    void request_pc_lan();
-    bool take_pc_lan(pc_link::PcLanInfo& info);
-    bool file_drop_running() const { return file_drop_.running(); }
-    int file_drop_port() const { return file_drop_.port(); }
-    std::string file_drop_token() const { return file_drop_.token(); }
 
 private:
-    enum class ClientKind { None, UsbTcp, LanTcp, WebHud };
-    bool send_active(const std::string& json, bool droppable);
-    void flush_active(int timeout_ms);
-    void drop_active_client();
     bool send(const std::string& json, bool droppable = false);
     void send_pet();
     void grant_key();
@@ -318,21 +254,12 @@ private:
     void try_listen();
     void send_chips();
     void send_navi();
-    void send_playbooks();
-    void run_playbook(const std::string& playbook_id);
-    void ensure_file_drop();
-    void send_files_info();
     static constexpr std::uintmax_t kMaxNaviArtBytes = 1024 * 1024;
-    static constexpr size_t kMaxSnapImageBytes = 512 * 1024;
-    static constexpr size_t kMaxClipboardBytes = 64 * 1024;
     bool send_frame_band(const std::string& screen, int w, int h, const std::vector<uint16_t>& px, int y0, int y1);
 
     model::PetConfig config_;
     View view_{View::Waiting};
     platform::jack::LineServer server_;
-    platform::jack::LineServer lan_server_;
-    platform::jack::WebHudServer web_hud_;
-    ClientKind client_kind_{ClientKind::None};
     platform::jack::Relay relay_;
     uint32_t listen_retry_ms_{0};
     std::string listen_error_;
@@ -401,10 +328,6 @@ private:
     std::string agent_cmd_;
     int agent_limit_{kAgentMaxSteps};  // steps allowed before asking to keep going
     std::string agent_held_;           // her next command, waiting for "Keep going?"
-    std::string pending_context_;      // latest opt-in screen/window snap attached to next chat
-    std::string last_snap_path_;       // saved snap image path on PET (optional)
-    std::string active_playbook_;      // playbook name if current agent run came from a playbook
-    std::string clipboard_;            // shared clipboard text (synced via {"t":"clip"})
 
     // net_open requests from relay threads, sent on the UI thread.
     struct Opens {
@@ -445,9 +368,7 @@ private:
     // Media relay for PC playback (files: jack_media_port, site: jack_media_port + 1).
     platform::jack::MediaRelay media_;
     platform::jack::MediaRelay site_;
-    platform::jack::FileDropServer file_drop_;
     std::deque<pc_link::Progress> progress_;
-    std::deque<pc_link::PcLanInfo> pc_lan_;
 };
 
 } // namespace viewmodel::chips

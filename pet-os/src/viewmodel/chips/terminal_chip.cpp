@@ -5,17 +5,14 @@
 #include "viewmodel/chips/terminal_chip.h"
 #include "model/navi.h"
 
-#include "platform/jack_link.h"
 #include "platform/net.h"
 #include "viewmodel/alice_viewmodel.h"
 
 #include <algorithm>
 #include <cctype>
-#include <filesystem>
 #include <fstream>
 #include <set>
 #include <sstream>
-#include <unistd.h>
 
 namespace viewmodel::chips {
 namespace {
@@ -193,50 +190,6 @@ const TerminalChip::Session* TerminalChip::session() const {
     return it == sessions_.end() ? nullptr : it->second.get();
 }
 
-namespace {
-std::string current_exe_path() {
-#ifdef __linux__
-    std::error_code ec;
-    const auto p = std::filesystem::read_symlink("/proc/self/exe", ec);
-    if (!ec && !p.empty()) return p.string();
-#endif
-    return "/usr/bin/pet-os";
-}
-
-std::string shell_single_quote(const std::string& v) {
-    std::string out = "'";
-    for (char c : v) {
-        if (c == '\'') out += "'\\''";
-        else out += c;
-    }
-    return out + "'";
-}
-}  // namespace
-
-std::vector<std::string> TerminalChip::build_ssh_argv(const model::PetConfig& config, const Host& host,
-                                                      const std::string& proxy_url, const std::string& self_exe) {
-    auto argv = platform::proc::split_command(config.ssh_cmd);
-    for (const char* option : {"-tt", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=20"}) {
-        argv.emplace_back(option);
-    }
-    std::string phost;
-    int pport = 0;
-    if (!proxy_url.empty() && platform::jack::parse_proxy_host_port(proxy_url, phost, pport)) {
-        const std::string exe = self_exe.empty() ? current_exe_path() : self_exe;
-        argv.emplace_back("-o");
-        argv.push_back("ProxyCommand=" + shell_single_quote(exe) + " --proxy-connect " + phost + ":" +
-                       std::to_string(pport) + " %h %p");
-    }
-    // An explicit bookmark port wins over ssh_config.
-    if (host.ssh_port >= 1 && host.ssh_port <= 65535) {
-        argv.emplace_back("-p");
-        argv.push_back(std::to_string(host.ssh_port));
-    }
-    argv.emplace_back("--");
-    argv.push_back(host.target);
-    return argv;
-}
-
 void TerminalChip::connect(size_t index) {
     if (index >= hosts_.size()) return;
     selected_ = index;
@@ -251,10 +204,19 @@ void TerminalChip::connect(size_t index) {
             touch();
             return;
         }
-        const std::string proxy = platform::jack::proxy_url();
-        const auto argv = build_ssh_argv(config_, host, proxy);
+        auto argv = platform::proc::split_command(config_.ssh_cmd);
+        for (const char* option : {"-tt", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=20"}) {
+            argv.emplace_back(option);
+        }
+        // An explicit bookmark port wins over ssh_config.
+        if (host.ssh_port >= 1 && host.ssh_port <= 65535) {
+            argv.emplace_back("-p");
+            argv.push_back(std::to_string(host.ssh_port));
+        }
+        argv.emplace_back("--");
+        argv.push_back(host.target);
         std::string error;
-        slot->screen.feed("Connecting to " + host.label + (proxy.empty() ? "" : " (via PC NET)") + "...\r\n");
+        slot->screen.feed("Connecting to " + host.label + "...\r\n");
         if (!slot->pty.start(argv, static_cast<int>(kCols), static_cast<int>(kRows), error)) {
             slot->screen.feed("\r\n" + error + "\r\n");
             slot->ended = true;

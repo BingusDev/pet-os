@@ -156,15 +156,6 @@ struct PetConfig {
     std::string jack_state_dir{"~/.local/share/pet-os"};
     // [jackin] reports = on | off: write a text report of each session at jack out.
     bool jack_reports{true};
-    // [jackin] file_port: authenticated two-way file drop HTTP server on listen (0 = off).
-    int jack_file_port{7346};
-    // [jackin] web_hud = on | off, web_port: built-in C++ Web HUD on listen (0 = off).
-    bool jack_web_hud{true};
-    int jack_web_port{7340};
-    // [jackin] lan_listen / lan_port: optional wireless/Tailscale Jack In listener.
-    // Empty = off (USB only). Connections here MUST present a [T] trusted PC token.
-    std::string jack_lan_listen;
-    int jack_lan_port{7347};
     // [clock] set=: run with a unix time to set the PET's clock (no battery clock).
     // Used with the time of a trusted Jack In PC or of the RomM server. Empty = never.
     std::string clock_set{"sudo -n /usr/libexec/pet-os/set-clock.sh"};
